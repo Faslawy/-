@@ -1,0 +1,6 @@
+{
+  "name": "فصلاوي | Faslawy",
+  "description": "نظام متكامل لإدارة السناتر والمراكز التعليمية: الطلاب، المجموعات، الحضور، المالية، والامتحانات.",
+  "requestFramePermissions": [],
+  "majorCapabilities": ["MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"]
+}

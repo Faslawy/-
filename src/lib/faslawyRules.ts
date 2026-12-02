@@ -408,28 +408,50 @@ export function resolveTeacherAccessState(input: {
   effectiveStatus: TeacherApprovalStatus;
   canAccessWorkspace: boolean;
 } {
-  const tokens = [
+  const approvalTokens = [
     normalizeStatusToken(input.teacherApprovalStatus),
-    normalizeStatusToken(input.teacherStatus),
     normalizeStatusToken(input.profileApprovalStatus),
+  ].filter((t): t is TeacherApprovalStatus => t !== null);
+
+  const legacyTokens = [
+    normalizeStatusToken(input.teacherStatus),
     normalizeStatusToken(input.profileStatus),
   ].filter((t): t is TeacherApprovalStatus => t !== null);
 
-  if (tokens.includes('terminated')) {
+  if (input.role === 'super_admin') {
+    const blockedSuper =
+      approvalTokens.some((t) => t !== 'approved') || legacyTokens.some((t) => t !== 'approved');
+    if (!blockedSuper) {
+      return { effectiveStatus: 'approved', canAccessWorkspace: true };
+    }
+  }
+
+  // Evaluate explicit approval_status lifecycle FIRST so legacy status='inactive' never masks pending/rejected/terminated
+  if (approvalTokens.includes('terminated')) {
     return { effectiveStatus: 'terminated', canAccessWorkspace: false };
   }
-  if (tokens.includes('suspended')) {
-    return { effectiveStatus: 'suspended', canAccessWorkspace: false };
-  }
-  if (tokens.includes('rejected')) {
+  if (approvalTokens.includes('rejected')) {
     return { effectiveStatus: 'rejected', canAccessWorkspace: false };
   }
-  if (tokens.includes('pending')) {
+  if (approvalTokens.includes('suspended')) {
+    return { effectiveStatus: 'suspended', canAccessWorkspace: false };
+  }
+  if (approvalTokens.includes('pending')) {
     return { effectiveStatus: 'pending', canAccessWorkspace: false };
   }
 
-  if (input.role === 'super_admin') {
-    return { effectiveStatus: 'approved', canAccessWorkspace: true };
+  // Legacy fallback if approval_status is absent or already 'approved'
+  if (legacyTokens.includes('terminated')) {
+    return { effectiveStatus: 'terminated', canAccessWorkspace: false };
+  }
+  if (legacyTokens.includes('rejected')) {
+    return { effectiveStatus: 'rejected', canAccessWorkspace: false };
+  }
+  if (legacyTokens.includes('suspended')) {
+    return { effectiveStatus: 'suspended', canAccessWorkspace: false };
+  }
+  if (legacyTokens.includes('pending')) {
+    return { effectiveStatus: 'pending', canAccessWorkspace: false };
   }
 
   if (input.role === 'teacher_admin') {
@@ -448,7 +470,8 @@ export function resolveTeacherAccessState(input: {
   }
 
   if (input.role === 'assistant' || input.role === 'student' || input.role === 'guardian') {
-    const profileBlocked = tokens.some((t) => t !== 'approved');
+    const profileBlocked =
+      approvalTokens.some((t) => t !== 'approved') || legacyTokens.some((t) => t !== 'approved');
     return {
       effectiveStatus: profileBlocked ? 'suspended' : 'approved',
       canAccessWorkspace: !profileBlocked,

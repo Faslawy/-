@@ -27,10 +27,10 @@
 - إضافة الفهارس الناقصة للمفاتيح الخارجية.
 - الإبقاء على القراءة العامة لجدول `plans` المنشورة فقط لـ `anon`.
 
-## الترحيل المضاف للترقية (`010_teacher_approval_and_admin_controls.sql`)
+## الترحيل المضاف للترقية (`010_teacher_approval_and_admin_controls.sql` — المراجعة الثانية المُصلحة)
 
-- إضافة مسار اعتماد المدرسين (`pending` -> `approved` / `rejected` / `suspended` / `terminated`) مع حفظ البيانات الحالية وحساب المالك `super_admin` دون مساس.
-- منع تعديل `role` أو `status` أو `approval_status` أو الحدود من طرف المستخدم غير المالك عبر Triggers وسياسات RLS تقييدية (`RESTRICTIVE`).
-- إضافة صلاحيات الكتابة للمالك على جدول `plans` (`GRANT INSERT, UPDATE, DELETE TO authenticated` مع سياسات `super_admin` فقط).
-- إضافة دوال إدارة المالك الكاملة (`submit_teacher_registration`, `admin_list_teachers_overview`, `admin_review_teacher_application`, `admin_manage_teacher_subscription`) وتفعيل حد الامتحانات الشهرية وتسجيل كل قرار في `audit_logs`.
+- **فصل حالة الموافقة عن قيود `status` القديمة**: يعتمد النظام على العمود الجديد `approval_status` (`pending` / `approved` / `rejected` / `suspended` / `terminated`) بينما تحافظ الدالة الداخلية `private._resolve_compatible_status` على التوافق الكامل مع قيود CHECK الموجودة في `profiles.status` و`teachers.status` دون كتابة قيم غير مسموحة (`pending` / `rejected` / `terminated`) داخل `status`.
+- **أقل امتياز ممكن على مخطط `private`**: منح `USAGE` فقط لـ `authenticated` دون `PUBLIC` أو `anon`، مع إلغاء جميع الصلاحيات الافتراضية على الدوال والجداول وحصر `EXECUTE` في الدوال المربوطة بـ `auth.uid()` داخلياً (دون قبول أي معرف مستخدم خارجي `p_actor_id` أو `p_user_id`) ونقل قراءة `auth.users` إلى داخل `SECURITY DEFINER`.
+- **حماية صارمة للصلاحيات ضد التعديل الذاتي**: إزالة الاعتماد على `current_user` تماماً داخل دوال `SECURITY DEFINER`، واستخدام `auth.uid()` وبيانات JWT و`session_user` و`current_setting('role', true)` عبر محفزات `BEFORE INSERT OR UPDATE` على `profiles` و`teachers`، بالإضافة إلى محفزات `BEFORE INSERT OR UPDATE OR DELETE` وسياسات `RESTRICTIVE` على جميع الجداول التشغيلية للمركز.
+- **إصلاح `plans` وإدارة المالك الكاملة**: منح صلاحيات `plans` لـ `super_admin` فقط، وتوفير دوال `submit_teacher_registration`, `admin_list_teachers_overview`, `admin_review_teacher_application`, `admin_manage_teacher_subscription` مع محولات آمنة لسجلات `audit_logs` و`notifications`.
 

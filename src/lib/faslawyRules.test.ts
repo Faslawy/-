@@ -244,6 +244,49 @@ test('teacher access gate blocks pending, rejected, suspended, and terminated te
     }),
     { effectiveStatus: 'suspended', canAccessWorkspace: false }
   );
+
+  // Legacy status='inactive' or 'suspended' MUST NOT mask approval_status='pending'/'rejected'/'terminated'
+  assert.deepEqual(
+    resolveTeacherAccessState({
+      role: 'teacher_admin',
+      profileStatus: 'inactive',
+      profileApprovalStatus: 'pending',
+      teacherStatus: 'inactive',
+      teacherApprovalStatus: 'pending',
+    }),
+    { effectiveStatus: 'pending', canAccessWorkspace: false }
+  );
+
+  assert.deepEqual(
+    resolveTeacherAccessState({
+      role: 'teacher_admin',
+      profileStatus: 'suspended',
+      profileApprovalStatus: 'rejected',
+      teacherStatus: 'suspended',
+      teacherApprovalStatus: 'rejected',
+    }),
+    { effectiveStatus: 'rejected', canAccessWorkspace: false }
+  );
+
+  assert.deepEqual(
+    resolveTeacherAccessState({
+      role: 'teacher_admin',
+      profileStatus: 'active',
+      profileApprovalStatus: 'approved',
+      teacherStatus: 'suspended',
+      teacherApprovalStatus: 'approved',
+    }),
+    { effectiveStatus: 'suspended', canAccessWorkspace: false }
+  );
+
+  assert.deepEqual(
+    resolveTeacherAccessState({
+      role: 'super_admin',
+      profileStatus: 'active',
+      profileApprovalStatus: 'approved',
+    }),
+    { effectiveStatus: 'approved', canAccessWorkspace: true }
+  );
 });
 
 test('teacher filtering searches by name, email, phone, and approval status cleanly', () => {

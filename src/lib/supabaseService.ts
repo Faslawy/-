@@ -164,7 +164,7 @@ export async function submitTeacherRegistration(input: {
     return (data as string | null) ?? null;
   }
 
-  // Fallback before migration 010 is executed on live DB: strictly create ONLY pending records
+  // Fallback before migration 010 is executed on live DB: strictly create ONLY non-active pending records
   if (error.code === 'PGRST202') {
     const { data: existingProfile } = await sb
       .from('profiles')
@@ -180,22 +180,27 @@ export async function submitTeacherRegistration(input: {
     }
 
     if (!existingProfile) {
-      const { error: pErr } = await sb.from('profiles').insert({
-        user_id: sessionUser.id,
-        role: 'teacher_admin',
-        display_name: displayName,
-        phone,
-        email: sessionUser.email || null,
-        status: 'pending',
-        approval_status: 'pending',
-      });
-      if (pErr?.code === '42703') {
-        await sb.from('profiles').insert({
+      for (const fallbackStatus of ['inactive', 'suspended'] as const) {
+        const { error: pErr } = await sb.from('profiles').insert({
           user_id: sessionUser.id,
           role: 'teacher_admin',
           display_name: displayName,
-          status: 'pending',
+          phone,
+          email: sessionUser.email || null,
+          status: fallbackStatus,
+          approval_status: 'pending',
         });
+        if (!pErr) break;
+        if (pErr.code === '42703') {
+          const { error: legPErr } = await sb.from('profiles').insert({
+            user_id: sessionUser.id,
+            role: 'teacher_admin',
+            display_name: displayName,
+            status: fallbackStatus,
+          });
+          if (!legPErr) break;
+        }
+        if (pErr.code !== '23514') break;
       }
     }
 
@@ -209,34 +214,42 @@ export async function submitTeacherRegistration(input: {
       return (existingTeacher as { id: string }).id;
     }
 
-    const { data: insertedTeacher, error: tErr } = await sb
-      .from('teachers')
-      .insert({
-        owner_user_id: sessionUser.id,
-        center_name: centerName,
-        subject,
-        phone,
-        status: 'pending',
-        approval_status: 'pending',
-      })
-      .select('id')
-      .maybeSingle();
-
-    if (tErr?.code === '42703') {
-      const { data: legacyTeacher } = await sb
+    for (const fallbackStatus of ['inactive', 'suspended'] as const) {
+      const { data: insertedTeacher, error: tErr } = await sb
         .from('teachers')
         .insert({
           owner_user_id: sessionUser.id,
           center_name: centerName,
           subject,
-          status: 'pending',
+          phone,
+          status: fallbackStatus,
+          approval_status: 'pending',
         })
         .select('id')
         .maybeSingle();
-      return (legacyTeacher as { id?: string } | null)?.id ?? null;
-    }
 
-    return (insertedTeacher as { id?: string } | null)?.id ?? null;
+      if (!tErr && insertedTeacher) {
+        return (insertedTeacher as { id: string }).id;
+      }
+
+      if (tErr?.code === '42703') {
+        const { data: legacyTeacher, error: legTErr } = await sb
+          .from('teachers')
+          .insert({
+            owner_user_id: sessionUser.id,
+            center_name: centerName,
+            subject,
+            status: fallbackStatus,
+          })
+          .select('id')
+          .maybeSingle();
+        if (!legTErr && legacyTeacher) {
+          return (legacyTeacher as { id: string }).id;
+        }
+      }
+
+      if (tErr?.code !== '23514') break;
+    }
   }
 
   return null;
@@ -425,7 +438,7 @@ export async function loadAuthSessionContext(
     }
     teacherId = teacher?.id ?? null;
 
-    if (teacher?.id) {
+    if (teacher?.id && teacher.approval_status === 'approved') {
       void sb
         .from('teachers')
         .update({ last_active_at: new Date().toISOString() })

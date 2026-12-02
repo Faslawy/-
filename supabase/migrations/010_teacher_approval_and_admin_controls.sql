@@ -1,13 +1,31 @@
 -- ============================================================================
--- Migration 010: Teacher Approval Gate, Super Admin Full Controls & Security
+-- Migration 010 (Revision 2): Teacher Approval Gate, Super Admin Controls & Security
 -- Project: Faslawy 3 (PostgreSQL 17 / Supabase)
--- Safe & Idempotent: Preserves all existing tables, rows, and super_admin.
+--
+-- Revision 2 Fixes:
+--   1. Status Constraint Safety: Keeps legacy `profiles.status` & `teachers.status`
+--      within existing schema CHECK constraints (never writes 'pending',
+--      'rejected', or 'terminated' into `status`), while separating owner approval
+--      lifecycle into `approval_status` ('pending'|'approved'|'rejected'|'suspended'|'terminated').
+--   2. Least-Privilege `private` Schema: Grants USAGE ONLY to `authenticated`
+--      (never PUBLIC or anon), revokes ALL default/function/table grants, removes
+--      caller-supplied `p_actor_id`/`p_user_id` params from all `authenticated`-callable
+--      helpers, moves `auth.users` lookup inside `SECURITY DEFINER`, and keeps
+--      internal helpers/triggers strictly revoked from `authenticated`.
+--   3. Tamper-Proof Privilege Guards: Completely eliminates `current_user` checks
+--      inside `SECURITY DEFINER` triggers; uses verified `auth.uid()`, JWT role,
+--      `session_user`, and `current_setting('role', true)` plus BEFORE INSERT &
+--      BEFORE UPDATE triggers on `profiles`, `teachers`, and core center tables.
+--
+-- Safe & Idempotent: Preserves all existing tables, rows, data, and `super_admin`.
 -- ============================================================================
 
--- 1) Ensure required approval, activity, contact & quota columns exist safely
+-- ----------------------------------------------------------------------------
+-- 1) Schema extensions (nullable first so backfill is strictly one-time & safe)
+-- ----------------------------------------------------------------------------
 ALTER TABLE public.profiles
   ADD COLUMN IF NOT EXISTS email TEXT,
-  ADD COLUMN IF NOT EXISTS approval_status TEXT NOT NULL DEFAULT 'pending',
+  ADD COLUMN IF NOT EXISTS approval_status TEXT,
   ADD COLUMN IF NOT EXISTS rejection_reason TEXT,
   ADD COLUMN IF NOT EXISTS approved_at TIMESTAMPTZ,
   ADD COLUMN IF NOT EXISTS approved_by UUID,
@@ -15,7 +33,7 @@ ALTER TABLE public.profiles
 
 ALTER TABLE public.teachers
   ADD COLUMN IF NOT EXISTS phone TEXT,
-  ADD COLUMN IF NOT EXISTS approval_status TEXT NOT NULL DEFAULT 'pending',
+  ADD COLUMN IF NOT EXISTS approval_status TEXT,
   ADD COLUMN IF NOT EXISTS rejection_reason TEXT,
   ADD COLUMN IF NOT EXISTS approved_at TIMESTAMPTZ,
   ADD COLUMN IF NOT EXISTS approved_by UUID,
@@ -33,12 +51,65 @@ ALTER TABLE public.subscriptions
   ADD COLUMN IF NOT EXISTS custom_max_assistants INTEGER,
   ADD COLUMN IF NOT EXISTS custom_max_exams INTEGER;
 
--- Add safe status constraints if missing
+-- One-time safe backfill of `approval_status` WITHOUT altering legacy `status` constraints.
+UPDATE public.profiles p
+SET
+  approval_status = CASE
+    WHEN p.role = 'super_admin' THEN 'approved'
+    WHEN p.status = 'active' THEN 'approved'
+    WHEN p.status IN ('suspended', 'inactive') THEN 'suspended'
+    ELSE 'pending'
+  END,
+  email = COALESCE(p.email, u.email),
+  approved_at = CASE
+    WHEN p.role = 'super_admin' OR p.status = 'active' THEN COALESCE(p.approved_at, p.created_at, now())
+    ELSE p.approved_at
+  END
+FROM auth.users u
+WHERE u.id = p.user_id
+  AND p.approval_status IS NULL;
+
+-- Backfill any profile rows lacking a matching auth.users row or ensure super_admin is never locked
+UPDATE public.profiles p
+SET
+  approval_status = CASE
+    WHEN p.role = 'super_admin' THEN 'approved'
+    WHEN p.status = 'active' THEN 'approved'
+    WHEN p.status IN ('suspended', 'inactive') THEN 'suspended'
+    ELSE 'pending'
+  END,
+  approved_at = CASE
+    WHEN p.role = 'super_admin' OR p.status = 'active' THEN COALESCE(p.approved_at, p.created_at, now())
+    ELSE p.approved_at
+  END
+WHERE p.approval_status IS NULL
+   OR (p.role = 'super_admin' AND p.approval_status <> 'approved');
+
+UPDATE public.teachers t
+SET
+  approval_status = CASE
+    WHEN t.status = 'active' THEN 'approved'
+    WHEN t.status IN ('suspended', 'inactive') THEN 'suspended'
+    ELSE 'pending'
+  END,
+  approved_at = CASE
+    WHEN t.status = 'active' THEN COALESCE(t.approved_at, t.created_at, now())
+    ELSE t.approved_at
+  END
+WHERE t.approval_status IS NULL;
+
+ALTER TABLE public.profiles
+  ALTER COLUMN approval_status SET DEFAULT 'pending',
+  ALTER COLUMN approval_status SET NOT NULL;
+
+ALTER TABLE public.teachers
+  ALTER COLUMN approval_status SET DEFAULT 'pending',
+  ALTER COLUMN approval_status SET NOT NULL;
+
 DO $$
 BEGIN
   IF NOT EXISTS (
-    SELECT 1 FROM pg_constraint
-    WHERE conname = 'profiles_approval_status_check'
+    SELECT 1 FROM pg_constraint WHERE conname = 'profiles_approval_status_check'
   ) THEN
     ALTER TABLE public.profiles
       ADD CONSTRAINT profiles_approval_status_check
@@ -46,8 +117,7 @@ BEGIN
   END IF;
 
   IF NOT EXISTS (
-    SELECT 1 FROM pg_constraint
-    WHERE conname = 'teachers_approval_status_check'
+    SELECT 1 FROM pg_constraint WHERE conname = 'teachers_approval_status_check'
   ) THEN
     ALTER TABLE public.teachers
       ADD CONSTRAINT teachers_approval_status_check
@@ -55,47 +125,276 @@ BEGIN
   END IF;
 END $$;
 
--- Preserve existing super_admin and any pre-existing active profiles/teachers
-UPDATE public.profiles p
-SET
-  approval_status = 'approved',
-  status = COALESCE(NULLIF(p.status, ''), 'active'),
-  email = COALESCE(p.email, u.email),
-  approved_at = COALESCE(p.approved_at, p.created_at, now())
-FROM auth.users u
-WHERE u.id = p.user_id
-  AND (p.role = 'super_admin' OR p.status = 'active');
-
-UPDATE public.teachers t
-SET
-  approval_status = CASE
-    WHEN t.status = 'active' THEN 'approved'
-    WHEN t.status IN ('rejected', 'suspended', 'terminated') THEN t.status
-    ELSE COALESCE(NULLIF(t.approval_status, ''), 'pending')
-  END,
-  approved_at = CASE
-    WHEN t.status = 'active' THEN COALESCE(t.approved_at, t.created_at, now())
-    ELSE t.approved_at
-  END;
-
 CREATE INDEX IF NOT EXISTS idx_profiles_approval_status ON public.profiles(approval_status);
 CREATE INDEX IF NOT EXISTS idx_teachers_approval_status ON public.teachers(approval_status);
 CREATE INDEX IF NOT EXISTS idx_teachers_owner_user_id ON public.teachers(owner_user_id);
 
--- 2) Ensure schemas & helper functions exist in private with empty search_path
+-- ----------------------------------------------------------------------------
+-- 2) Private schema with strict least-privilege setup
+-- ----------------------------------------------------------------------------
 CREATE SCHEMA IF NOT EXISTS private;
+
 REVOKE ALL ON SCHEMA private FROM PUBLIC;
 REVOKE ALL ON SCHEMA private FROM anon;
 REVOKE ALL ON SCHEMA private FROM authenticated;
+-- Minimum privilege: ONLY USAGE to authenticated so RLS expressions on public.* tables
+-- and SECURITY INVOKER wrappers in public can resolve strictly whitelisted helpers.
+GRANT USAGE ON SCHEMA private TO authenticated;
 
-CREATE OR REPLACE FUNCTION private.is_super_admin(p_user_id UUID DEFAULT auth.uid())
+REVOKE ALL ON ALL TABLES IN SCHEMA private FROM PUBLIC, anon, authenticated;
+REVOKE ALL ON ALL SEQUENCES IN SCHEMA private FROM PUBLIC, anon, authenticated;
+REVOKE ALL ON ALL FUNCTIONS IN SCHEMA private FROM PUBLIC, anon, authenticated;
+
+ALTER DEFAULT PRIVILEGES IN SCHEMA private REVOKE ALL ON TABLES FROM PUBLIC, anon, authenticated;
+ALTER DEFAULT PRIVILEGES IN SCHEMA private REVOKE ALL ON SEQUENCES FROM PUBLIC, anon, authenticated;
+ALTER DEFAULT PRIVILEGES IN SCHEMA private REVOKE ALL ON FUNCTIONS FROM PUBLIC, anon, authenticated;
+
+-- ----------------------------------------------------------------------------
+-- 3) Internal-only security & compatibility helpers (NOT executable by clients)
+-- ----------------------------------------------------------------------------
+
+-- Dynamically picks a legacy `status` value compatible with any existing CHECK constraint on `p_table`.
+-- Guarantees non-approved states NEVER receive 'active' unless 'active' is literally the only allowed token.
+CREATE OR REPLACE FUNCTION private._resolve_compatible_status(
+  p_table REGCLASS,
+  p_target_approval_status TEXT,
+  p_fallback_current TEXT DEFAULT NULL
+)
+RETURNS TEXT
+LANGUAGE plpgsql
+STABLE
+SECURITY DEFINER
+SET search_path = ''
+AS $$
+DECLARE
+  v_constraint_defs TEXT[];
+  v_candidates TEXT[];
+  v_candidate TEXT;
+  v_def TEXT;
+  v_allowed TEXT[];
+  v_all_match BOOLEAN;
+BEGIN
+  IF p_target_approval_status = 'approved' THEN
+    v_candidates := ARRAY['active'];
+  ELSIF p_target_approval_status = 'suspended' THEN
+    v_candidates := ARRAY['suspended', 'inactive', 'disabled', 'paused'];
+  ELSE
+    -- pending, rejected, terminated -> prefer non-active tokens allowed by legacy CHECK constraints
+    v_candidates := ARRAY['inactive', 'suspended', 'disabled', 'pending'];
+  END IF;
+
+  IF p_fallback_current IS NOT NULL
+     AND p_fallback_current <> 'active'
+     AND p_target_approval_status <> 'approved' THEN
+    v_candidates := v_candidates || ARRAY[p_fallback_current];
+  END IF;
+
+  SELECT ARRAY_AGG(pg_get_constraintdef(c.oid))
+  INTO v_constraint_defs
+  FROM pg_constraint c
+  WHERE c.conrelid = p_table
+    AND c.contype = 'c'
+    AND pg_get_constraintdef(c.oid) ~* '\mstatus\M'
+    AND pg_get_constraintdef(c.oid) !~* 'approval_status';
+
+  IF v_constraint_defs IS NULL OR array_length(v_constraint_defs, 1) IS NULL THEN
+    IF p_target_approval_status = 'approved' THEN
+      RETURN 'active';
+    ELSIF p_target_approval_status = 'suspended' THEN
+      RETURN 'suspended';
+    ELSE
+      RETURN 'inactive';
+    END IF;
+  END IF;
+
+  FOREACH v_candidate IN ARRAY v_candidates LOOP
+    v_all_match := TRUE;
+    FOREACH v_def IN ARRAY v_constraint_defs LOOP
+      SELECT ARRAY_AGG(m[1])
+      INTO v_allowed
+      FROM regexp_matches(v_def, '''([^'']+)''', 'g') AS m;
+
+      IF v_allowed IS NOT NULL AND NOT (v_candidate = ANY(v_allowed)) THEN
+        v_all_match := FALSE;
+        EXIT;
+      END IF;
+    END LOOP;
+
+    IF v_all_match THEN
+      RETURN v_candidate;
+    END IF;
+  END LOOP;
+
+  -- Absolute last resort if an existing table constraint permits only e.g. 'active'
+  IF p_fallback_current IS NOT NULL THEN
+    RETURN p_fallback_current;
+  END IF;
+
+  RETURN 'active';
+END;
+$$;
+
+-- Safe logger into audit_logs regardless of column variant (entity/metadata vs entity_type/details)
+CREATE OR REPLACE FUNCTION private._safe_insert_audit_log(
+  p_actor_id UUID,
+  p_actor_role TEXT,
+  p_action TEXT,
+  p_entity TEXT,
+  p_entity_id UUID,
+  p_metadata JSONB
+)
+RETURNS VOID
+LANGUAGE plpgsql
+SECURITY DEFINER
+SET search_path = ''
+AS $$
+DECLARE
+  v_cols TEXT[];
+  v_insert_cols TEXT[] := ARRAY[]::TEXT[];
+  v_insert_vals TEXT[] := ARRAY[]::TEXT[];
+BEGIN
+  SELECT ARRAY_AGG(column_name::TEXT)
+  INTO v_cols
+  FROM information_schema.columns
+  WHERE table_schema = 'public'
+    AND table_name = 'audit_logs';
+
+  IF v_cols IS NULL THEN
+    RETURN;
+  END IF;
+
+  IF 'actor_id' = ANY(v_cols) THEN
+    v_insert_cols := v_insert_cols || 'actor_id';
+    v_insert_vals := v_insert_vals || '$1';
+  ELSIF 'actor_user_id' = ANY(v_cols) THEN
+    v_insert_cols := v_insert_cols || 'actor_user_id';
+    v_insert_vals := v_insert_vals || '$1';
+  END IF;
+
+  IF 'actor_role' = ANY(v_cols) THEN
+    v_insert_cols := v_insert_cols || 'actor_role';
+    v_insert_vals := v_insert_vals || '$2';
+  END IF;
+
+  IF 'action' = ANY(v_cols) THEN
+    v_insert_cols := v_insert_cols || 'action';
+    v_insert_vals := v_insert_vals || '$3';
+  END IF;
+
+  IF 'entity' = ANY(v_cols) THEN
+    v_insert_cols := v_insert_cols || 'entity';
+    v_insert_vals := v_insert_vals || '$4';
+  ELSIF 'entity_type' = ANY(v_cols) THEN
+    v_insert_cols := v_insert_cols || 'entity_type';
+    v_insert_vals := v_insert_vals || '$4';
+  END IF;
+
+  IF 'entity_id' = ANY(v_cols) THEN
+    v_insert_cols := v_insert_cols || 'entity_id';
+    v_insert_vals := v_insert_vals || '$5';
+  END IF;
+
+  IF 'metadata' = ANY(v_cols) THEN
+    v_insert_cols := v_insert_cols || 'metadata';
+    v_insert_vals := v_insert_vals || '$6';
+  ELSIF 'details' = ANY(v_cols) THEN
+    v_insert_cols := v_insert_cols || 'details';
+    v_insert_vals := v_insert_vals || '$6';
+  END IF;
+
+  IF array_length(v_insert_cols, 1) IS NULL OR array_length(v_insert_cols, 1) = 0 THEN
+    RETURN;
+  END IF;
+
+  EXECUTE format(
+    'INSERT INTO public.audit_logs (%s) VALUES (%s)',
+    array_to_string(v_insert_cols, ', '),
+    array_to_string(v_insert_vals, ', ')
+  )
+  USING p_actor_id, p_actor_role, p_action, p_entity, p_entity_id, p_metadata;
+EXCEPTION
+  WHEN OTHERS THEN
+    -- Audit insertion must never break core transactional registration/approval if optional NOT NULL column differs
+    NULL;
+END;
+$$;
+
+CREATE OR REPLACE FUNCTION private._safe_insert_notification(
+  p_user_id UUID,
+  p_title TEXT,
+  p_body TEXT
+)
+RETURNS VOID
+LANGUAGE plpgsql
+SECURITY DEFINER
+SET search_path = ''
+AS $$
+DECLARE
+  v_cols TEXT[];
+  v_insert_cols TEXT[] := ARRAY[]::TEXT[];
+  v_insert_vals TEXT[] := ARRAY[]::TEXT[];
+BEGIN
+  SELECT ARRAY_AGG(column_name::TEXT)
+  INTO v_cols
+  FROM information_schema.columns
+  WHERE table_schema = 'public'
+    AND table_name = 'notifications';
+
+  IF v_cols IS NULL THEN
+    RETURN;
+  END IF;
+
+  IF 'user_id' = ANY(v_cols) THEN
+    v_insert_cols := v_insert_cols || 'user_id';
+    v_insert_vals := v_insert_vals || '$1';
+  ELSIF 'recipient_user_id' = ANY(v_cols) THEN
+    v_insert_cols := v_insert_cols || 'recipient_user_id';
+    v_insert_vals := v_insert_vals || '$1';
+  END IF;
+
+  IF 'title' = ANY(v_cols) THEN
+    v_insert_cols := v_insert_cols || 'title';
+    v_insert_vals := v_insert_vals || '$2';
+  END IF;
+
+  IF 'body' = ANY(v_cols) THEN
+    v_insert_cols := v_insert_cols || 'body';
+    v_insert_vals := v_insert_vals || '$3';
+  ELSIF 'message' = ANY(v_cols) THEN
+    v_insert_cols := v_insert_cols || 'message';
+    v_insert_vals := v_insert_vals || '$3';
+  END IF;
+
+  IF 'is_read' = ANY(v_cols) THEN
+    v_insert_cols := v_insert_cols || 'is_read';
+    v_insert_vals := v_insert_vals || 'FALSE';
+  END IF;
+
+  IF array_length(v_insert_cols, 1) IS NULL OR array_length(v_insert_cols, 1) = 0 THEN
+    RETURN;
+  END IF;
+
+  EXECUTE format(
+    'INSERT INTO public.notifications (%s) VALUES (%s)',
+    array_to_string(v_insert_cols, ', '),
+    array_to_string(v_insert_vals, ', ')
+  )
+  USING p_user_id, p_title, p_body;
+EXCEPTION
+  WHEN OTHERS THEN
+    NULL;
+END;
+$$;
+
+-- Internal UID checks (NEVER granted to authenticated/anon/PUBLIC)
+CREATE OR REPLACE FUNCTION private._is_super_admin_uid(p_user_id UUID)
 RETURNS BOOLEAN
 LANGUAGE sql
 STABLE
 SECURITY DEFINER
 SET search_path = ''
 AS $$
-  SELECT EXISTS (
+  SELECT p_user_id IS NOT NULL AND EXISTS (
     SELECT 1
     FROM public.profiles pr
     WHERE pr.user_id = p_user_id
@@ -105,35 +404,33 @@ AS $$
   );
 $$;
 
-CREATE OR REPLACE FUNCTION private.is_approved_teacher(p_user_id UUID DEFAULT auth.uid())
+CREATE OR REPLACE FUNCTION private._is_teacher_approved_by_id(p_teacher_id UUID)
 RETURNS BOOLEAN
 LANGUAGE sql
 STABLE
 SECURITY DEFINER
 SET search_path = ''
 AS $$
-  SELECT EXISTS (
+  SELECT p_teacher_id IS NOT NULL AND EXISTS (
     SELECT 1
-    FROM public.profiles pr
-    JOIN public.teachers t ON t.owner_user_id = pr.user_id
-    WHERE pr.user_id = p_user_id
-      AND pr.role = 'teacher_admin'
-      AND pr.status = 'active'
-      AND pr.approval_status = 'approved'
+    FROM public.teachers t
+    JOIN public.profiles p_owner ON p_owner.user_id = t.owner_user_id
+    WHERE t.id = p_teacher_id
       AND t.status = 'active'
       AND t.approval_status = 'approved'
+      AND p_owner.status = 'active'
+      AND p_owner.approval_status = 'approved'
   );
 $$;
 
--- Helper for RLS policies (active teacher OR approved assistant of active approved teacher)
-CREATE OR REPLACE FUNCTION private.is_approved_center_actor(p_teacher_id UUID, p_user_id UUID DEFAULT auth.uid())
+CREATE OR REPLACE FUNCTION private._is_approved_center_actor_uid(p_teacher_id UUID, p_user_id UUID)
 RETURNS BOOLEAN
 LANGUAGE sql
 STABLE
 SECURITY DEFINER
 SET search_path = ''
 AS $$
-  SELECT EXISTS (
+  SELECT p_teacher_id IS NOT NULL AND p_user_id IS NOT NULL AND EXISTS (
     SELECT 1
     FROM public.teachers t
     JOIN public.profiles p_owner ON p_owner.user_id = t.owner_user_id
@@ -159,7 +456,108 @@ AS $$
   );
 $$;
 
--- 3) Fix plans table privileges & strict super_admin write policy
+-- Helper that evaluates if the current DB/API execution context is a trusted DB migration/admin/service_role session.
+-- NEVER inspects `current_user` (which changes to owner inside SECURITY DEFINER!).
+CREATE OR REPLACE FUNCTION private._is_privileged_trigger_caller()
+RETURNS BOOLEAN
+LANGUAGE plpgsql
+STABLE
+SECURITY DEFINER
+SET search_path = ''
+AS $$
+DECLARE
+  v_uid UUID := auth.uid();
+  v_jwt_role TEXT := COALESCE(
+    NULLIF(current_setting('request.jwt.claim.role', true), ''),
+    NULLIF((NULLIF(current_setting('request.jwt.claims', true), '')::jsonb ->> 'role'), ''),
+    ''
+  );
+  v_set_role TEXT := COALESCE(NULLIF(current_setting('role', true), ''), 'none');
+BEGIN
+  -- 1) Server-side service_role JWT
+  IF v_jwt_role = 'service_role' THEN
+    RETURN TRUE;
+  END IF;
+
+  -- 2) Direct Postgres / Supabase SQL Editor / Supabase Auth Admin trigger WITHOUT any API role/JWT
+  IF session_user IN ('postgres', 'supabase_admin', 'supabase_auth_admin')
+     AND v_uid IS NULL
+     AND v_jwt_role = ''
+     AND v_set_role IN ('none', 'postgres', 'supabase_admin', 'supabase_auth_admin') THEN
+    RETURN TRUE;
+  END IF;
+
+  -- 3) Authenticated super_admin verified via JWT `auth.uid()`
+  IF v_uid IS NOT NULL AND private._is_super_admin_uid(v_uid) THEN
+    RETURN TRUE;
+  END IF;
+
+  RETURN FALSE;
+END;
+$$;
+
+REVOKE ALL ON FUNCTION private._resolve_compatible_status(REGCLASS, TEXT, TEXT) FROM PUBLIC, anon, authenticated;
+REVOKE ALL ON FUNCTION private._safe_insert_audit_log(UUID, TEXT, TEXT, TEXT, UUID, JSONB) FROM PUBLIC, anon, authenticated;
+REVOKE ALL ON FUNCTION private._safe_insert_notification(UUID, TEXT, TEXT) FROM PUBLIC, anon, authenticated;
+REVOKE ALL ON FUNCTION private._is_super_admin_uid(UUID) FROM PUBLIC, anon, authenticated;
+REVOKE ALL ON FUNCTION private._is_teacher_approved_by_id(UUID) FROM PUBLIC, anon, authenticated;
+REVOKE ALL ON FUNCTION private._is_approved_center_actor_uid(UUID, UUID) FROM PUBLIC, anon, authenticated;
+REVOKE ALL ON FUNCTION private._is_privileged_trigger_caller() FROM PUBLIC, anon, authenticated;
+
+-- ----------------------------------------------------------------------------
+-- 4) Caller-locked RLS helpers (zero user-id parameters -> bind strictly to auth.uid())
+-- ----------------------------------------------------------------------------
+CREATE OR REPLACE FUNCTION private.current_is_super_admin()
+RETURNS BOOLEAN
+LANGUAGE sql
+STABLE
+SECURITY DEFINER
+SET search_path = ''
+AS $$
+  SELECT private._is_super_admin_uid(auth.uid());
+$$;
+
+CREATE OR REPLACE FUNCTION private.current_is_approved_teacher()
+RETURNS BOOLEAN
+LANGUAGE sql
+STABLE
+SECURITY DEFINER
+SET search_path = ''
+AS $$
+  SELECT auth.uid() IS NOT NULL AND EXISTS (
+    SELECT 1
+    FROM public.profiles pr
+    JOIN public.teachers t ON t.owner_user_id = pr.user_id
+    WHERE pr.user_id = auth.uid()
+      AND pr.role = 'teacher_admin'
+      AND pr.status = 'active'
+      AND pr.approval_status = 'approved'
+      AND t.status = 'active'
+      AND t.approval_status = 'approved'
+  );
+$$;
+
+CREATE OR REPLACE FUNCTION private.current_is_approved_center_actor(p_teacher_id UUID)
+RETURNS BOOLEAN
+LANGUAGE sql
+STABLE
+SECURITY DEFINER
+SET search_path = ''
+AS $$
+  SELECT private._is_approved_center_actor_uid(p_teacher_id, auth.uid());
+$$;
+
+REVOKE ALL ON FUNCTION private.current_is_super_admin() FROM PUBLIC, anon, authenticated;
+REVOKE ALL ON FUNCTION private.current_is_approved_teacher() FROM PUBLIC, anon, authenticated;
+REVOKE ALL ON FUNCTION private.current_is_approved_center_actor(UUID) FROM PUBLIC, anon, authenticated;
+
+GRANT EXECUTE ON FUNCTION private.current_is_super_admin() TO authenticated;
+GRANT EXECUTE ON FUNCTION private.current_is_approved_teacher() TO authenticated;
+GRANT EXECUTE ON FUNCTION private.current_is_approved_center_actor(UUID) TO authenticated;
+
+-- ----------------------------------------------------------------------------
+-- 5) Fix `plans` table privileges & strict `super_admin` write policies
+-- ----------------------------------------------------------------------------
 GRANT SELECT ON public.plans TO anon, authenticated;
 GRANT INSERT, UPDATE, DELETE ON public.plans TO authenticated;
 
@@ -170,30 +568,78 @@ DROP POLICY IF EXISTS "plans_super_admin_delete" ON public.plans;
 
 CREATE POLICY "plans_super_admin_insert"
   ON public.plans FOR INSERT TO authenticated
-  WITH CHECK (private.is_super_admin((SELECT auth.uid())));
+  WITH CHECK (private.current_is_super_admin());
 
 CREATE POLICY "plans_super_admin_update"
   ON public.plans FOR UPDATE TO authenticated
-  USING (private.is_super_admin((SELECT auth.uid())))
-  WITH CHECK (private.is_super_admin((SELECT auth.uid())));
+  USING (private.current_is_super_admin())
+  WITH CHECK (private.current_is_super_admin());
 
 CREATE POLICY "plans_super_admin_delete"
   ON public.plans FOR DELETE TO authenticated
-  USING (private.is_super_admin((SELECT auth.uid())));
+  USING (private.current_is_super_admin());
 
--- 4) Prevent privilege/role/status self-escalation on profiles & teachers
+-- ----------------------------------------------------------------------------
+-- 6) Tamper-proof INSERT & UPDATE guard triggers on `profiles` and `teachers`
+-- ----------------------------------------------------------------------------
 CREATE OR REPLACE FUNCTION private.guard_profile_privilege_columns()
 RETURNS TRIGGER
 LANGUAGE plpgsql
 SECURITY DEFINER
 SET search_path = ''
 AS $$
+DECLARE
+  v_uid UUID := auth.uid();
 BEGIN
-  IF current_user IN ('postgres', 'supabase_admin') OR private.is_super_admin(auth.uid()) THEN
+  IF private._is_privileged_trigger_caller() THEN
     RETURN NEW;
   END IF;
 
-  IF NEW.role IS DISTINCT FROM OLD.role
+  IF TG_OP = 'INSERT' THEN
+    IF NEW.role = 'super_admin' THEN
+      RAISE EXCEPTION 'FORBIDDEN: Only platform owner can assign super_admin role.'
+        USING ERRCODE = '42501';
+    END IF;
+
+    IF NEW.role IN ('assistant', 'student', 'guardian') THEN
+      -- Invited portal accounts can only be created when a valid invite exists for this flow
+      IF NEW.user_id IS DISTINCT FROM v_uid
+         OR NEW.approved_by IS NOT NULL
+         OR NEW.rejection_reason IS NOT NULL
+         OR NOT EXISTS (
+           SELECT 1
+           FROM public.portal_invites pi
+           WHERE pi.revoked_at IS NULL
+             AND (pi.redeemed_by = v_uid OR pi.redeemed_at IS NULL)
+         ) THEN
+        RAISE EXCEPTION 'FORBIDDEN: Portal role requires a valid non-revoked invitation.'
+          USING ERRCODE = '42501';
+      END IF;
+
+      -- Keep invited non-teacher accounts compatible even when legacy invite RPC omits approval_status
+      IF NEW.status = 'active' AND COALESCE(NEW.approval_status, 'pending') = 'pending' THEN
+        NEW.approval_status := 'approved';
+        NEW.approved_at := COALESCE(NEW.approved_at, now());
+      END IF;
+      RETURN NEW;
+    END IF;
+
+    IF NEW.user_id IS DISTINCT FROM v_uid
+       OR NEW.role IS DISTINCT FROM 'teacher_admin'
+       OR NEW.approval_status IS DISTINCT FROM 'pending'
+       OR NEW.status = 'active'
+       OR NEW.approved_at IS NOT NULL
+       OR NEW.approved_by IS NOT NULL
+       OR NEW.rejection_reason IS NOT NULL THEN
+      RAISE EXCEPTION 'FORBIDDEN: Only platform owner can assign elevated roles or pre-approved accounts.'
+        USING ERRCODE = '42501';
+    END IF;
+    RETURN NEW;
+  END IF;
+
+  -- UPDATE: non-owners may NEVER modify identity, role, status, approval_status, or audit metadata
+  IF NEW.user_id IS DISTINCT FROM OLD.user_id
+     OR NEW.role IS DISTINCT FROM OLD.role
      OR NEW.status IS DISTINCT FROM OLD.status
      OR NEW.approval_status IS DISTINCT FROM OLD.approval_status
      OR NEW.approved_at IS DISTINCT FROM OLD.approved_at
@@ -209,7 +655,7 @@ $$;
 
 DROP TRIGGER IF EXISTS trg_guard_profile_privilege_columns ON public.profiles;
 CREATE TRIGGER trg_guard_profile_privilege_columns
-  BEFORE UPDATE ON public.profiles
+  BEFORE INSERT OR UPDATE ON public.profiles
   FOR EACH ROW
   EXECUTE FUNCTION private.guard_profile_privilege_columns();
 
@@ -219,20 +665,46 @@ LANGUAGE plpgsql
 SECURITY DEFINER
 SET search_path = ''
 AS $$
+DECLARE
+  v_uid UUID := auth.uid();
 BEGIN
-  IF current_user IN ('postgres', 'supabase_admin') OR private.is_super_admin(auth.uid()) THEN
+  IF private._is_privileged_trigger_caller() THEN
     RETURN NEW;
   END IF;
 
-  IF NEW.status IS DISTINCT FROM OLD.status
+  IF TG_OP = 'INSERT' THEN
+    IF NEW.owner_user_id IS DISTINCT FROM v_uid
+       OR NEW.approval_status IS DISTINCT FROM 'pending'
+       OR NEW.status = 'active'
+       OR NEW.approved_at IS NOT NULL
+       OR NEW.approved_by IS NOT NULL
+       OR NEW.suspended_at IS NOT NULL
+       OR NEW.terminated_at IS NOT NULL
+       OR NEW.rejection_reason IS NOT NULL
+       OR NEW.max_exams_per_month IS NOT NULL THEN
+      RAISE EXCEPTION 'FORBIDDEN: New teacher accounts must start pending owner approval without elevated quotas.'
+        USING ERRCODE = '42501';
+    END IF;
+    RETURN NEW;
+  END IF;
+
+  -- Block non-approved teachers from mutating any business fields
+  IF OLD.approval_status IS DISTINCT FROM 'approved' THEN
+    RAISE EXCEPTION 'FORBIDDEN: Pending, rejected, suspended, or terminated teacher records cannot be edited.'
+      USING ERRCODE = '42501';
+  END IF;
+
+  -- UPDATE: non-owners may NEVER modify ownership, status, approval_status, timestamps, or quotas
+  IF NEW.id IS DISTINCT FROM OLD.id
+     OR NEW.owner_user_id IS DISTINCT FROM OLD.owner_user_id
+     OR NEW.status IS DISTINCT FROM OLD.status
      OR NEW.approval_status IS DISTINCT FROM OLD.approval_status
      OR NEW.approved_at IS DISTINCT FROM OLD.approved_at
      OR NEW.approved_by IS DISTINCT FROM OLD.approved_by
      OR NEW.suspended_at IS DISTINCT FROM OLD.suspended_at
      OR NEW.terminated_at IS DISTINCT FROM OLD.terminated_at
      OR NEW.rejection_reason IS DISTINCT FROM OLD.rejection_reason
-     OR NEW.max_exams_per_month IS DISTINCT FROM OLD.max_exams_per_month
-     OR NEW.owner_user_id IS DISTINCT FROM OLD.owner_user_id THEN
+     OR NEW.max_exams_per_month IS DISTINCT FROM OLD.max_exams_per_month THEN
     RAISE EXCEPTION 'FORBIDDEN: Only platform owner can approve, suspend, terminate, or change teacher limits.'
       USING ERRCODE = '42501';
   END IF;
@@ -243,19 +715,22 @@ $$;
 
 DROP TRIGGER IF EXISTS trg_guard_teacher_privilege_columns ON public.teachers;
 CREATE TRIGGER trg_guard_teacher_privilege_columns
-  BEFORE UPDATE ON public.teachers
+  BEFORE INSERT OR UPDATE ON public.teachers
   FOR EACH ROW
   EXECUTE FUNCTION private.guard_teacher_privilege_columns();
 
--- Restrictive RLS on teachers/profiles/subscriptions so non-super_admin cannot insert approved records
+REVOKE ALL ON FUNCTION private.guard_profile_privilege_columns() FROM PUBLIC, anon, authenticated;
+REVOKE ALL ON FUNCTION private.guard_teacher_privilege_columns() FROM PUBLIC, anon, authenticated;
+
+-- Self-insert RLS policies aligned with existing legacy status constraints (non-active) + pending approval_status
 DROP POLICY IF EXISTS "profiles_self_insert_pending" ON public.profiles;
 CREATE POLICY "profiles_self_insert_pending"
   ON public.profiles FOR INSERT TO authenticated
   WITH CHECK (
     user_id = (SELECT auth.uid())
     AND role = 'teacher_admin'
-    AND status = 'pending'
     AND approval_status = 'pending'
+    AND status <> 'active'
   );
 
 DROP POLICY IF EXISTS "teachers_self_insert_pending" ON public.teachers;
@@ -263,12 +738,14 @@ CREATE POLICY "teachers_self_insert_pending"
   ON public.teachers FOR INSERT TO authenticated
   WITH CHECK (
     owner_user_id = (SELECT auth.uid())
-    AND status = 'pending'
     AND approval_status = 'pending'
+    AND status <> 'active'
   );
 
--- 5) Automatic pending teacher registration on Auth user creation + explicit RPC
-CREATE OR REPLACE FUNCTION private.register_pending_teacher_for_user(
+-- ----------------------------------------------------------------------------
+-- 7) Teacher registration on Auth user creation + safe RPC
+-- ----------------------------------------------------------------------------
+CREATE OR REPLACE FUNCTION private._register_pending_teacher_for_uid(
   p_user_id UUID,
   p_email TEXT,
   p_display_name TEXT,
@@ -284,6 +761,8 @@ AS $$
 DECLARE
   v_teacher_id UUID;
   v_existing_role TEXT;
+  v_profile_status TEXT;
+  v_teacher_status TEXT;
 BEGIN
   IF p_user_id IS NULL THEN
     RAISE EXCEPTION 'FORBIDDEN: Unauthenticated request' USING ERRCODE = '42501';
@@ -297,25 +776,33 @@ BEGIN
     RAISE EXCEPTION 'FORBIDDEN: Cannot overwrite super_admin profile' USING ERRCODE = '42501';
   END IF;
 
-  INSERT INTO public.profiles (
-    user_id, email, role, display_name, phone, status, approval_status, last_active_at
-  )
-  VALUES (
-    p_user_id,
-    NULLIF(TRIM(p_email), ''),
-    'teacher_admin',
-    COALESCE(NULLIF(TRIM(p_display_name), ''), 'مدرس جديد'),
-    NULLIF(TRIM(p_phone), ''),
-    'pending',
-    'pending',
-    now()
-  )
-  ON CONFLICT (user_id) DO UPDATE
-  SET
-    email = COALESCE(EXCLUDED.email, public.profiles.email),
-    display_name = COALESCE(NULLIF(EXCLUDED.display_name, ''), public.profiles.display_name),
-    phone = COALESCE(EXCLUDED.phone, public.profiles.phone),
-    last_active_at = now();
+  v_profile_status := private._resolve_compatible_status('public.profiles'::regclass, 'pending', NULL);
+  v_teacher_status := private._resolve_compatible_status('public.teachers'::regclass, 'pending', NULL);
+
+  IF v_existing_role IS NULL THEN
+    INSERT INTO public.profiles (
+      user_id, email, role, display_name, phone, status, approval_status, last_active_at
+    )
+    VALUES (
+      p_user_id,
+      NULLIF(TRIM(p_email), ''),
+      'teacher_admin',
+      COALESCE(NULLIF(TRIM(p_display_name), ''), 'مدرس جديد'),
+      NULLIF(TRIM(p_phone), ''),
+      v_profile_status,
+      'pending',
+      now()
+    );
+  ELSE
+    -- Existing non-admin profile: update only non-privileged metadata (never changes status or approval_status)
+    UPDATE public.profiles
+    SET
+      email = COALESCE(NULLIF(TRIM(p_email), ''), public.profiles.email),
+      display_name = COALESCE(NULLIF(TRIM(p_display_name), ''), public.profiles.display_name),
+      phone = COALESCE(NULLIF(TRIM(p_phone), ''), public.profiles.phone),
+      last_active_at = now()
+    WHERE user_id = p_user_id;
+  END IF;
 
   SELECT id INTO v_teacher_id
   FROM public.teachers
@@ -331,14 +818,13 @@ BEGIN
       COALESCE(NULLIF(TRIM(p_center_name), ''), NULLIF(TRIM(p_display_name), ''), 'مركز تعليمي جديد'),
       NULLIF(TRIM(p_subject), ''),
       NULLIF(TRIM(p_phone), ''),
-      'pending',
+      v_teacher_status,
       'pending',
       now()
     )
     RETURNING id INTO v_teacher_id;
 
-    INSERT INTO public.audit_logs (actor_id, actor_role, action, entity, entity_id, metadata)
-    VALUES (
+    PERFORM private._safe_insert_audit_log(
       p_user_id,
       'teacher_admin',
       'teacher_registration_submitted',
@@ -347,7 +833,7 @@ BEGIN
       jsonb_build_object(
         'center_name', COALESCE(NULLIF(TRIM(p_center_name), ''), p_display_name),
         'email', p_email,
-        'status', 'pending'
+        'approval_status', 'pending'
       )
     );
   END IF;
@@ -355,6 +841,8 @@ BEGIN
   RETURN v_teacher_id;
 END;
 $$;
+
+REVOKE ALL ON FUNCTION private._register_pending_teacher_for_uid(UUID, TEXT, TEXT, TEXT, TEXT, TEXT) FROM PUBLIC, anon, authenticated;
 
 CREATE OR REPLACE FUNCTION private.on_auth_user_created_teacher()
 RETURNS TRIGGER
@@ -364,7 +852,7 @@ SET search_path = ''
 AS $$
 BEGIN
   IF COALESCE(NEW.raw_user_meta_data->>'registration_type', '') = 'teacher' THEN
-    PERFORM private.register_pending_teacher_for_user(
+    PERFORM private._register_pending_teacher_for_uid(
       NEW.id,
       NEW.email,
       COALESCE(NEW.raw_user_meta_data->>'display_name', NEW.email),
@@ -377,11 +865,49 @@ BEGIN
 END;
 $$;
 
+REVOKE ALL ON FUNCTION private.on_auth_user_created_teacher() FROM PUBLIC, anon, authenticated;
+
 DROP TRIGGER IF EXISTS on_auth_user_created_faslawy_teacher ON auth.users;
 CREATE TRIGGER on_auth_user_created_faslawy_teacher
   AFTER INSERT ON auth.users
   FOR EACH ROW
   EXECUTE FUNCTION private.on_auth_user_created_teacher();
+
+-- Reads `auth.uid()` and `auth.users.email` strictly inside SECURITY DEFINER (never in SECURITY INVOKER!)
+CREATE OR REPLACE FUNCTION private.submit_teacher_registration_for_current_user(
+  p_center_name TEXT,
+  p_subject TEXT DEFAULT NULL,
+  p_phone TEXT DEFAULT NULL,
+  p_display_name TEXT DEFAULT NULL
+)
+RETURNS UUID
+LANGUAGE plpgsql
+SECURITY DEFINER
+SET search_path = ''
+AS $$
+DECLARE
+  v_uid UUID := auth.uid();
+  v_email TEXT;
+BEGIN
+  IF v_uid IS NULL THEN
+    RAISE EXCEPTION 'FORBIDDEN: Authentication required' USING ERRCODE = '42501';
+  END IF;
+
+  SELECT email INTO v_email FROM auth.users WHERE id = v_uid;
+
+  RETURN private._register_pending_teacher_for_uid(
+    v_uid,
+    v_email,
+    p_display_name,
+    p_center_name,
+    p_subject,
+    p_phone
+  );
+END;
+$$;
+
+REVOKE ALL ON FUNCTION private.submit_teacher_registration_for_current_user(TEXT, TEXT, TEXT, TEXT) FROM PUBLIC, anon, authenticated;
+GRANT EXECUTE ON FUNCTION private.submit_teacher_registration_for_current_user(TEXT, TEXT, TEXT, TEXT) TO authenticated;
 
 CREATE OR REPLACE FUNCTION public.submit_teacher_registration(
   p_center_name TEXT,
@@ -394,32 +920,23 @@ LANGUAGE plpgsql
 SECURITY INVOKER
 SET search_path = ''
 AS $$
-DECLARE
-  v_uid UUID := auth.uid();
-  v_email TEXT;
 BEGIN
-  IF v_uid IS NULL THEN
-    RAISE EXCEPTION 'FORBIDDEN: Authentication required' USING ERRCODE = '42501';
-  END IF;
-  SELECT email INTO v_email FROM auth.users WHERE id = v_uid;
-  RETURN private.register_pending_teacher_for_user(
-    v_uid,
-    v_email,
-    p_display_name,
+  RETURN private.submit_teacher_registration_for_current_user(
     p_center_name,
     p_subject,
-    p_phone
+    p_phone,
+    p_display_name
   );
 END;
 $$;
 
-REVOKE ALL ON FUNCTION public.submit_teacher_registration(TEXT, TEXT, TEXT, TEXT) FROM PUBLIC;
-REVOKE ALL ON FUNCTION public.submit_teacher_registration(TEXT, TEXT, TEXT, TEXT) FROM anon;
+REVOKE ALL ON FUNCTION public.submit_teacher_registration(TEXT, TEXT, TEXT, TEXT) FROM PUBLIC, anon, authenticated;
 GRANT EXECUTE ON FUNCTION public.submit_teacher_registration(TEXT, TEXT, TEXT, TEXT) TO authenticated;
 
--- 6) Super Admin Teacher Management & Approval RPCs
+-- ----------------------------------------------------------------------------
+-- 8) Super Admin Teacher Review, Subscription & Overview RPCs (caller bound to auth.uid())
+-- ----------------------------------------------------------------------------
 CREATE OR REPLACE FUNCTION private.admin_review_teacher_application_impl(
-  p_actor_id UUID,
   p_teacher_id UUID,
   p_decision TEXT,
   p_reason TEXT DEFAULT NULL
@@ -430,13 +947,17 @@ SECURITY DEFINER
 SET search_path = ''
 AS $$
 DECLARE
+  v_actor_id UUID := auth.uid();
   v_teacher RECORD;
-  v_new_profile_status TEXT;
+  v_owner_role TEXT;
   v_new_approval_status TEXT;
+  v_new_teacher_status TEXT;
+  v_new_profile_status TEXT;
+  v_clean_reason TEXT := NULLIF(TRIM(p_reason), '');
   v_notif_title TEXT;
   v_notif_body TEXT;
 BEGIN
-  IF NOT private.is_super_admin(p_actor_id) THEN
+  IF NOT private._is_super_admin_uid(v_actor_id) THEN
     RAISE EXCEPTION 'FORBIDDEN: Only super_admin can review teacher accounts.' USING ERRCODE = '42501';
   END IF;
 
@@ -445,37 +966,45 @@ BEGIN
     RAISE EXCEPTION 'Teacher record not found';
   END IF;
 
+  SELECT role INTO v_owner_role FROM public.profiles WHERE user_id = v_teacher.owner_user_id;
+  IF v_owner_role = 'super_admin' THEN
+    RAISE EXCEPTION 'FORBIDDEN: Cannot modify super_admin account status via teacher review.' USING ERRCODE = '42501';
+  END IF;
+
   IF p_decision IN ('approve', 'reactivate') THEN
-    v_new_profile_status := 'active';
     v_new_approval_status := 'approved';
+    v_clean_reason := NULL;
     v_notif_title := 'تم تفعيل حسابك في فصلاوي';
     v_notif_body := 'وافق مالك المنصة على تفعيل حسابك كمدرس. يمكنك الآن دخول لوحة إدارة مركزك.';
   ELSIF p_decision = 'reject' THEN
-    v_new_profile_status := 'rejected';
+    IF v_clean_reason IS NULL THEN
+      RAISE EXCEPTION 'Rejection reason is required';
+    END IF;
     v_new_approval_status := 'rejected';
     v_notif_title := 'تم رفض طلب الانضمام';
-    v_notif_body := COALESCE(NULLIF(TRIM(p_reason), ''), 'تم رفض طلب انضمام المدرس من قبل مالك المنصة.');
+    v_notif_body := v_clean_reason;
   ELSIF p_decision = 'suspend' THEN
-    v_new_profile_status := 'suspended';
     v_new_approval_status := 'suspended';
     v_notif_title := 'تم إيقاف الحساب مؤقتاً';
-    v_notif_body := COALESCE(NULLIF(TRIM(p_reason), ''), 'تم إيقاف حساب المدرس مؤقتاً من قبل مالك المنصة.');
+    v_notif_body := COALESCE(v_clean_reason, 'تم إيقاف حساب المدرس مؤقتاً من قبل مالك المنصة.');
   ELSIF p_decision = 'terminate' THEN
-    v_new_profile_status := 'terminated';
     v_new_approval_status := 'terminated';
     v_notif_title := 'تم إنهاء وصول الحساب';
-    v_notif_body := COALESCE(NULLIF(TRIM(p_reason), ''), 'تم إنهاء صلاحية الوصول لهذا الحساب من قبل مالك المنصة.');
+    v_notif_body := COALESCE(v_clean_reason, 'تم إنهاء صلاحية الوصول لهذا الحساب من قبل مالك المنصة.');
   ELSE
     RAISE EXCEPTION 'Unsupported decision: %', p_decision;
   END IF;
 
+  v_new_teacher_status := private._resolve_compatible_status('public.teachers'::regclass, v_new_approval_status, v_teacher.status);
+  v_new_profile_status := private._resolve_compatible_status('public.profiles'::regclass, v_new_approval_status, NULL);
+
   UPDATE public.teachers
   SET
-    status = v_new_profile_status,
+    status = v_new_teacher_status,
     approval_status = v_new_approval_status,
-    rejection_reason = CASE WHEN p_decision IN ('approve', 'reactivate') THEN NULL ELSE NULLIF(TRIM(p_reason), '') END,
+    rejection_reason = CASE WHEN p_decision IN ('approve', 'reactivate') THEN NULL ELSE v_clean_reason END,
     approved_at = CASE WHEN p_decision IN ('approve', 'reactivate') THEN now() ELSE approved_at END,
-    approved_by = CASE WHEN p_decision IN ('approve', 'reactivate') THEN p_actor_id ELSE approved_by END,
+    approved_by = CASE WHEN p_decision IN ('approve', 'reactivate') THEN v_actor_id ELSE approved_by END,
     suspended_at = CASE WHEN p_decision = 'suspend' THEN now() ELSE suspended_at END,
     terminated_at = CASE WHEN p_decision = 'terminate' THEN now() ELSE terminated_at END
   WHERE id = p_teacher_id;
@@ -484,18 +1013,17 @@ BEGIN
   SET
     status = v_new_profile_status,
     approval_status = v_new_approval_status,
-    rejection_reason = CASE WHEN p_decision IN ('approve', 'reactivate') THEN NULL ELSE NULLIF(TRIM(p_reason), '') END,
+    rejection_reason = CASE WHEN p_decision IN ('approve', 'reactivate') THEN NULL ELSE v_clean_reason END,
     approved_at = CASE WHEN p_decision IN ('approve', 'reactivate') THEN now() ELSE approved_at END,
-    approved_by = CASE WHEN p_decision IN ('approve', 'reactivate') THEN p_actor_id ELSE approved_by END,
+    approved_by = CASE WHEN p_decision IN ('approve', 'reactivate') THEN v_actor_id ELSE approved_by END,
     updated_at = now()
-  WHERE user_id = v_teacher.owner_user_id;
+  WHERE user_id = v_teacher.owner_user_id
+    AND role <> 'super_admin';
 
-  INSERT INTO public.notifications (user_id, title, body, is_read)
-  VALUES (v_teacher.owner_user_id, v_notif_title, v_notif_body, FALSE);
+  PERFORM private._safe_insert_notification(v_teacher.owner_user_id, v_notif_title, v_notif_body);
 
-  INSERT INTO public.audit_logs (actor_id, actor_role, action, entity, entity_id, metadata)
-  VALUES (
-    p_actor_id,
+  PERFORM private._safe_insert_audit_log(
+    v_actor_id,
     'super_admin',
     'teacher_' || p_decision,
     'teachers',
@@ -504,18 +1032,22 @@ BEGIN
       'owner_user_id', v_teacher.owner_user_id,
       'center_name', v_teacher.center_name,
       'decision', p_decision,
-      'reason', p_reason,
-      'new_status', v_new_approval_status
+      'reason', v_clean_reason,
+      'approval_status', v_new_approval_status,
+      'legacy_status', v_new_teacher_status
     )
   );
 
   RETURN jsonb_build_object(
     'teacher_id', p_teacher_id,
-    'status', v_new_profile_status,
+    'status', v_new_teacher_status,
     'approval_status', v_new_approval_status
   );
 END;
 $$;
+
+REVOKE ALL ON FUNCTION private.admin_review_teacher_application_impl(UUID, TEXT, TEXT) FROM PUBLIC, anon, authenticated;
+GRANT EXECUTE ON FUNCTION private.admin_review_teacher_application_impl(UUID, TEXT, TEXT) TO authenticated;
 
 CREATE OR REPLACE FUNCTION public.admin_review_teacher_application(
   p_teacher_id UUID,
@@ -528,16 +1060,14 @@ SECURITY INVOKER
 SET search_path = ''
 AS $$
 BEGIN
-  RETURN private.admin_review_teacher_application_impl(auth.uid(), p_teacher_id, p_decision, p_reason);
+  RETURN private.admin_review_teacher_application_impl(p_teacher_id, p_decision, p_reason);
 END;
 $$;
 
-REVOKE ALL ON FUNCTION public.admin_review_teacher_application(UUID, TEXT, TEXT) FROM PUBLIC;
-REVOKE ALL ON FUNCTION public.admin_review_teacher_application(UUID, TEXT, TEXT) FROM anon;
+REVOKE ALL ON FUNCTION public.admin_review_teacher_application(UUID, TEXT, TEXT) FROM PUBLIC, anon, authenticated;
 GRANT EXECUTE ON FUNCTION public.admin_review_teacher_application(UUID, TEXT, TEXT) TO authenticated;
 
 CREATE OR REPLACE FUNCTION private.admin_manage_teacher_subscription_impl(
-  p_actor_id UUID,
   p_teacher_id UUID,
   p_plan_id UUID,
   p_duration_days INTEGER DEFAULT 30,
@@ -553,17 +1083,27 @@ SECURITY DEFINER
 SET search_path = ''
 AS $$
 DECLARE
+  v_actor_id UUID := auth.uid();
   v_plan RECORD;
   v_sub_id UUID;
   v_days INTEGER := GREATEST(1, COALESCE(p_duration_days, 30));
+  v_sub_status TEXT := COALESCE(NULLIF(TRIM(p_status), ''), 'active');
 BEGIN
-  IF NOT private.is_super_admin(p_actor_id) THEN
+  IF NOT private._is_super_admin_uid(v_actor_id) THEN
     RAISE EXCEPTION 'FORBIDDEN: Only super_admin can manage subscriptions or quotas.' USING ERRCODE = '42501';
+  END IF;
+
+  IF v_sub_status NOT IN ('active', 'trialing', 'past_due', 'expired', 'canceled') THEN
+    RAISE EXCEPTION 'Invalid subscription status: %', v_sub_status;
   END IF;
 
   SELECT * INTO v_plan FROM public.plans WHERE id = p_plan_id;
   IF NOT FOUND THEN
     RAISE EXCEPTION 'Selected plan not found';
+  END IF;
+
+  IF NOT EXISTS (SELECT 1 FROM public.teachers WHERE id = p_teacher_id) THEN
+    RAISE EXCEPTION 'Teacher not found';
   END IF;
 
   SELECT id INTO v_sub_id
@@ -580,7 +1120,7 @@ BEGIN
     VALUES (
       p_teacher_id,
       p_plan_id,
-      COALESCE(NULLIF(TRIM(p_status), ''), 'active'),
+      v_sub_status,
       now(),
       now() + make_interval(days => v_days),
       COALESCE(p_max_students, v_plan.max_students),
@@ -595,25 +1135,24 @@ BEGIN
     UPDATE public.subscriptions
     SET
       plan_id = p_plan_id,
-      status = COALESCE(NULLIF(TRIM(p_status), ''), 'active'),
+      status = v_sub_status,
       starts_at = COALESCE(starts_at, now()),
       ends_at = GREATEST(now(), COALESCE(ends_at, now())) + make_interval(days => v_days),
       max_students = COALESCE(p_max_students, v_plan.max_students),
-      custom_max_students = COALESCE(p_max_students, custom_max_students),
-      custom_max_groups = COALESCE(p_max_groups, custom_max_groups),
-      custom_max_assistants = COALESCE(p_max_assistants, custom_max_assistants),
-      custom_max_exams = COALESCE(p_max_exams, custom_max_exams),
+      custom_max_students = p_max_students,
+      custom_max_groups = p_max_groups,
+      custom_max_assistants = p_max_assistants,
+      custom_max_exams = p_max_exams,
       updated_at = now()
     WHERE id = v_sub_id;
   END IF;
 
   UPDATE public.teachers
-  SET max_exams_per_month = COALESCE(p_max_exams, max_exams_per_month)
+  SET max_exams_per_month = p_max_exams
   WHERE id = p_teacher_id;
 
-  INSERT INTO public.audit_logs (actor_id, actor_role, action, entity, entity_id, metadata)
-  VALUES (
-    p_actor_id,
+  PERFORM private._safe_insert_audit_log(
+    v_actor_id,
     'super_admin',
     'teacher_subscription_updated',
     'subscriptions',
@@ -622,7 +1161,7 @@ BEGIN
       'teacher_id', p_teacher_id,
       'plan_id', p_plan_id,
       'duration_days', v_days,
-      'status', p_status,
+      'status', v_sub_status,
       'max_students', p_max_students,
       'max_groups', p_max_groups,
       'max_assistants', p_max_assistants,
@@ -633,6 +1172,9 @@ BEGIN
   RETURN v_sub_id;
 END;
 $$;
+
+REVOKE ALL ON FUNCTION private.admin_manage_teacher_subscription_impl(UUID, UUID, INTEGER, TEXT, INTEGER, INTEGER, INTEGER, INTEGER) FROM PUBLIC, anon, authenticated;
+GRANT EXECUTE ON FUNCTION private.admin_manage_teacher_subscription_impl(UUID, UUID, INTEGER, TEXT, INTEGER, INTEGER, INTEGER, INTEGER) TO authenticated;
 
 CREATE OR REPLACE FUNCTION public.admin_manage_teacher_subscription(
   p_teacher_id UUID,
@@ -651,7 +1193,6 @@ SET search_path = ''
 AS $$
 BEGIN
   RETURN private.admin_manage_teacher_subscription_impl(
-    auth.uid(),
     p_teacher_id,
     p_plan_id,
     p_duration_days,
@@ -664,11 +1205,10 @@ BEGIN
 END;
 $$;
 
-REVOKE ALL ON FUNCTION public.admin_manage_teacher_subscription(UUID, UUID, INTEGER, TEXT, INTEGER, INTEGER, INTEGER, INTEGER) FROM PUBLIC;
-REVOKE ALL ON FUNCTION public.admin_manage_teacher_subscription(UUID, UUID, INTEGER, TEXT, INTEGER, INTEGER, INTEGER, INTEGER) FROM anon;
+REVOKE ALL ON FUNCTION public.admin_manage_teacher_subscription(UUID, UUID, INTEGER, TEXT, INTEGER, INTEGER, INTEGER, INTEGER) FROM PUBLIC, anon, authenticated;
 GRANT EXECUTE ON FUNCTION public.admin_manage_teacher_subscription(UUID, UUID, INTEGER, TEXT, INTEGER, INTEGER, INTEGER, INTEGER) TO authenticated;
 
-CREATE OR REPLACE FUNCTION private.admin_list_teachers_overview_impl(p_actor_id UUID)
+CREATE OR REPLACE FUNCTION private.admin_list_teachers_overview_impl()
 RETURNS TABLE (
   teacher_id UUID,
   owner_user_id UUID,
@@ -699,7 +1239,7 @@ SECURITY DEFINER
 SET search_path = ''
 AS $$
 BEGIN
-  IF NOT private.is_super_admin(p_actor_id) THEN
+  IF NOT private._is_super_admin_uid(auth.uid()) THEN
     RAISE EXCEPTION 'FORBIDDEN: Only super_admin can view all teacher accounts.' USING ERRCODE = '42501';
   END IF;
 
@@ -745,6 +1285,9 @@ BEGIN
 END;
 $$;
 
+REVOKE ALL ON FUNCTION private.admin_list_teachers_overview_impl() FROM PUBLIC, anon, authenticated;
+GRANT EXECUTE ON FUNCTION private.admin_list_teachers_overview_impl() TO authenticated;
+
 CREATE OR REPLACE FUNCTION public.admin_list_teachers_overview()
 RETURNS TABLE (
   teacher_id UUID,
@@ -776,20 +1319,191 @@ SECURITY INVOKER
 SET search_path = ''
 AS $$
 BEGIN
-  RETURN QUERY SELECT * FROM private.admin_list_teachers_overview_impl(auth.uid());
+  RETURN QUERY SELECT * FROM private.admin_list_teachers_overview_impl();
 END;
 $$;
 
-REVOKE ALL ON FUNCTION public.admin_list_teachers_overview() FROM PUBLIC;
-REVOKE ALL ON FUNCTION public.admin_list_teachers_overview() FROM anon;
+REVOKE ALL ON FUNCTION public.admin_list_teachers_overview() FROM PUBLIC, anon, authenticated;
 GRANT EXECUTE ON FUNCTION public.admin_list_teachers_overview() TO authenticated;
 
--- 7) Enforce approval + monthly exam limits via RESTRICTIVE RLS & Triggers on tenant tables
--- Using RESTRICTIVE policies ensures pending/rejected/suspended teachers cannot bypass approval even if an older permissive policy exists.
+-- ----------------------------------------------------------------------------
+-- 9) RESTRICTIVE RLS policies across ALL tenant tables (column-aware, zero 42703 risk)
+-- ----------------------------------------------------------------------------
 DO $$
 DECLARE
   v_table TEXT;
+  v_has_teacher_id BOOLEAN;
+  v_has_group_id BOOLEAN;
+  v_has_exam_id BOOLEAN;
+  v_has_payment_id BOOLEAN;
+  v_has_student_id BOOLEAN;
+  v_has_member_id BOOLEAN;
   v_tables TEXT[] := ARRAY[
+    'students',
+    'groups',
+    'group_students',
+    'group_schedules',
+    'group_sessions',
+    'attendance',
+    'student_qr_tokens',
+    'student_charges',
+    'payments',
+    'payment_allocations',
+    'expenses',
+    'daily_closures',
+    'exams',
+    'exam_scores',
+    'portal_invites',
+    'guardian_links',
+    'card_templates',
+    'message_templates',
+    'message_consents',
+    'tenant_members',
+    'assistant_permissions',
+    'sync_actions',
+    'subscriptions',
+    'platform_payments'
+  ];
+  v_actor_expr TEXT;
+  v_student_guardian_ok TEXT :=
+    'EXISTS (SELECT 1 FROM public.profiles pr WHERE pr.user_id = (SELECT auth.uid()) AND pr.role IN (''student'', ''guardian'') AND pr.status = ''active'' AND pr.approval_status = ''approved'')';
+BEGIN
+  FOREACH v_table IN ARRAY v_tables LOOP
+    CONTINUE WHEN to_regclass(format('public.%I', v_table)) IS NULL;
+
+    SELECT EXISTS (
+      SELECT 1 FROM information_schema.columns
+      WHERE table_schema = 'public' AND table_name = v_table AND column_name = 'teacher_id'
+    ) INTO v_has_teacher_id;
+
+    v_actor_expr := NULL;
+
+    IF v_has_teacher_id THEN
+      v_actor_expr := 'private.current_is_approved_center_actor(teacher_id)';
+    ELSE
+      SELECT EXISTS (
+        SELECT 1 FROM information_schema.columns
+        WHERE table_schema = 'public' AND table_name = v_table AND column_name = 'group_id'
+      ) INTO v_has_group_id;
+
+      SELECT EXISTS (
+        SELECT 1 FROM information_schema.columns
+        WHERE table_schema = 'public' AND table_name = v_table AND column_name = 'exam_id'
+      ) INTO v_has_exam_id;
+
+      SELECT EXISTS (
+        SELECT 1 FROM information_schema.columns
+        WHERE table_schema = 'public' AND table_name = v_table AND column_name = 'payment_id'
+      ) INTO v_has_payment_id;
+
+      SELECT EXISTS (
+        SELECT 1 FROM information_schema.columns
+        WHERE table_schema = 'public' AND table_name = v_table AND column_name = 'student_id'
+      ) INTO v_has_student_id;
+
+      SELECT EXISTS (
+        SELECT 1 FROM information_schema.columns
+        WHERE table_schema = 'public' AND table_name = v_table AND column_name = 'member_id'
+      ) INTO v_has_member_id;
+
+      IF v_has_group_id THEN
+        v_actor_expr := 'EXISTS (SELECT 1 FROM public.groups g WHERE g.id = group_id AND private.current_is_approved_center_actor(g.teacher_id))';
+      ELSIF v_has_exam_id THEN
+        v_actor_expr := 'EXISTS (SELECT 1 FROM public.exams e WHERE e.id = exam_id AND private.current_is_approved_center_actor(e.teacher_id))';
+      ELSIF v_has_payment_id THEN
+        v_actor_expr := 'EXISTS (SELECT 1 FROM public.payments p WHERE p.id = payment_id AND private.current_is_approved_center_actor(p.teacher_id))';
+      ELSIF v_has_student_id THEN
+        v_actor_expr := 'EXISTS (SELECT 1 FROM public.students s WHERE s.id = student_id AND private.current_is_approved_center_actor(s.teacher_id))';
+      ELSIF v_has_member_id THEN
+        v_actor_expr := 'EXISTS (SELECT 1 FROM public.tenant_members tm WHERE tm.id = member_id AND private.current_is_approved_center_actor(tm.teacher_id))';
+      END IF;
+    END IF;
+
+    IF v_actor_expr IS NULL THEN
+      CONTINUE;
+    END IF;
+
+    EXECUTE format('DROP POLICY IF EXISTS "restrict_approved_teacher_write_%s" ON public.%I;', v_table, v_table);
+
+    IF v_table IN ('subscriptions', 'platform_payments') THEN
+      -- Owner-only writes; approved teachers/assistants may only read own center billing rows
+      EXECUTE format(
+        'CREATE POLICY "restrict_approved_teacher_write_%s" ON public.%I AS RESTRICTIVE FOR ALL TO authenticated USING (private.current_is_super_admin() OR %s) WITH CHECK (private.current_is_super_admin());',
+        v_table,
+        v_table,
+        v_actor_expr
+      );
+    ELSE
+      EXECUTE format(
+        'CREATE POLICY "restrict_approved_teacher_write_%s" ON public.%I AS RESTRICTIVE FOR ALL TO authenticated USING (private.current_is_super_admin() OR %s OR %s) WITH CHECK (private.current_is_super_admin() OR %s);',
+        v_table,
+        v_table,
+        v_actor_expr,
+        v_student_guardian_ok,
+        v_actor_expr
+      );
+    END IF;
+  END LOOP;
+END $$;
+
+-- ----------------------------------------------------------------------------
+-- 10) Defense-in-depth write triggers (block unapproved teachers even via legacy RPCs)
+-- ----------------------------------------------------------------------------
+CREATE OR REPLACE FUNCTION private.guard_approved_center_write()
+RETURNS TRIGGER
+LANGUAGE plpgsql
+SECURITY DEFINER
+SET search_path = ''
+AS $$
+DECLARE
+  v_uid UUID := auth.uid();
+  v_row JSONB;
+  v_teacher_id UUID;
+  v_student_id UUID;
+BEGIN
+  IF private._is_privileged_trigger_caller() THEN
+    RETURN COALESCE(NEW, OLD);
+  END IF;
+
+  v_row := CASE WHEN TG_OP = 'DELETE' THEN to_jsonb(OLD) ELSE to_jsonb(NEW) END;
+
+  IF v_row ? 'teacher_id' AND NULLIF(v_row->>'teacher_id', '') IS NOT NULL THEN
+    v_teacher_id := (v_row->>'teacher_id')::UUID;
+  ELSIF v_row ? 'student_id' AND NULLIF(v_row->>'student_id', '') IS NOT NULL THEN
+    v_student_id := (v_row->>'student_id')::UUID;
+    SELECT s.teacher_id INTO v_teacher_id FROM public.students s WHERE s.id = v_student_id;
+  ELSIF TG_TABLE_NAME = 'group_sessions' AND v_row ? 'group_id' THEN
+    SELECT g.teacher_id INTO v_teacher_id FROM public.groups g WHERE g.id = (v_row->>'group_id')::UUID;
+  ELSIF TG_TABLE_NAME = 'exam_scores' AND v_row ? 'exam_id' THEN
+    SELECT e.teacher_id INTO v_teacher_id FROM public.exams e WHERE e.id = (v_row->>'exam_id')::UUID;
+  END IF;
+
+  -- Allow student invite redemption on `students` ONLY if linking user_id to an approved center without altering other columns
+  IF TG_TABLE_NAME = 'students'
+     AND TG_OP = 'UPDATE'
+     AND OLD.user_id IS NULL
+     AND NEW.user_id = v_uid
+     AND (to_jsonb(NEW) - 'user_id' - 'updated_at') = (to_jsonb(OLD) - 'user_id' - 'updated_at') THEN
+    IF private._is_teacher_approved_by_id(v_teacher_id) THEN
+      RETURN NEW;
+    END IF;
+    RAISE EXCEPTION 'FORBIDDEN: Center account is not approved by platform owner.' USING ERRCODE = '42501';
+  END IF;
+
+  IF NOT private._is_approved_center_actor_uid(v_teacher_id, v_uid) THEN
+    RAISE EXCEPTION 'FORBIDDEN: Teacher account is pending owner approval or inactive.' USING ERRCODE = '42501';
+  END IF;
+
+  RETURN COALESCE(NEW, OLD);
+END;
+$$;
+
+REVOKE ALL ON FUNCTION private.guard_approved_center_write() FROM PUBLIC, anon, authenticated;
+
+DO $$
+DECLARE
+  v_table TEXT;
+  v_core_tables TEXT[] := ARRAY[
     'students',
     'groups',
     'group_sessions',
@@ -799,22 +1513,21 @@ DECLARE
     'expenses',
     'daily_closures',
     'exams',
-    'portal_invites',
-    'card_templates',
-    'message_templates'
+    'exam_scores',
+    'portal_invites'
   ];
 BEGIN
-  FOREACH v_table IN ARRAY v_tables LOOP
-    EXECUTE format('DROP POLICY IF EXISTS "restrict_approved_teacher_write_%s" ON public.%I;', v_table, v_table);
+  FOREACH v_table IN ARRAY v_core_tables LOOP
+    CONTINUE WHEN to_regclass(format('public.%I', v_table)) IS NULL;
+    EXECUTE format('DROP TRIGGER IF EXISTS trg_guard_approved_center_write ON public.%I;', v_table);
     EXECUTE format(
-      'CREATE POLICY "restrict_approved_teacher_write_%s" ON public.%I AS RESTRICTIVE FOR ALL TO authenticated USING (private.is_super_admin((SELECT auth.uid())) OR private.is_approved_center_actor(teacher_id, (SELECT auth.uid())) OR EXISTS (SELECT 1 FROM public.profiles pr WHERE pr.user_id = (SELECT auth.uid()) AND pr.role IN (''student'', ''guardian'') AND pr.status = ''active'')) WITH CHECK (private.is_super_admin((SELECT auth.uid())) OR private.is_approved_center_actor(teacher_id, (SELECT auth.uid())));',
-      v_table,
+      'CREATE TRIGGER trg_guard_approved_center_write BEFORE INSERT OR UPDATE OR DELETE ON public.%I FOR EACH ROW EXECUTE FUNCTION private.guard_approved_center_write();',
       v_table
     );
   END LOOP;
 END $$;
 
--- Monthly exam limit enforcement trigger (counts exams in current calendar month per teacher)
+-- Monthly exam limit enforcement trigger (enforces approval + monthly quota per teacher)
 CREATE OR REPLACE FUNCTION private.enforce_monthly_exam_quota()
 RETURNS TRIGGER
 LANGUAGE plpgsql
@@ -822,10 +1535,12 @@ SECURITY DEFINER
 SET search_path = ''
 AS $$
 DECLARE
+  v_uid UUID := auth.uid();
   v_limit INTEGER;
   v_used INTEGER;
 BEGIN
-  IF NOT private.is_approved_center_actor(NEW.teacher_id, auth.uid()) AND NOT private.is_super_admin(auth.uid()) THEN
+  IF NOT private._is_privileged_trigger_caller()
+     AND NOT private._is_approved_center_actor_uid(NEW.teacher_id, v_uid) THEN
     RAISE EXCEPTION 'FORBIDDEN: Teacher account is not active or pending owner approval.' USING ERRCODE = '42501';
   END IF;
 
@@ -856,6 +1571,8 @@ BEGIN
   RETURN NEW;
 END;
 $$;
+
+REVOKE ALL ON FUNCTION private.enforce_monthly_exam_quota() FROM PUBLIC, anon, authenticated;
 
 DROP TRIGGER IF EXISTS trg_enforce_monthly_exam_quota ON public.exams;
 CREATE TRIGGER trg_enforce_monthly_exam_quota

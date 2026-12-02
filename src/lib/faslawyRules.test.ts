@@ -8,8 +8,11 @@ import {
   checkPlanQuota,
   encodePlanDescriptionWithDiscount,
   evaluateAttendanceEligibility,
+  filterTeachersBySearchAndStatus,
   isAllowedExamType,
   parsePlanPresentation,
+  resolveEffectiveTeacherQuotas,
+  resolveTeacherAccessState,
   translateSupabaseError,
   validateExamCreation,
   validatePaymentReversal,
@@ -177,4 +180,108 @@ test('plan description discount encoding and parsing stays clean without leaking
   assert.equal(parsedEmptyDesc.discountPercent, 15);
   assert.equal(parsedEmptyDesc.finalPrice, 170);
 });
+
+test('teacher access gate blocks pending, rejected, suspended, and terminated teachers until super_admin approves', () => {
+  assert.deepEqual(
+    resolveTeacherAccessState({
+      role: 'teacher_admin',
+      profileStatus: 'pending',
+      profileApprovalStatus: 'pending',
+      teacherStatus: 'pending',
+      teacherApprovalStatus: 'pending',
+    }),
+    { effectiveStatus: 'pending', canAccessWorkspace: false }
+  );
+
+  assert.deepEqual(
+    resolveTeacherAccessState({
+      role: 'teacher_admin',
+      profileStatus: 'active',
+      profileApprovalStatus: 'approved',
+      teacherStatus: 'suspended',
+      teacherApprovalStatus: 'suspended',
+    }),
+    { effectiveStatus: 'suspended', canAccessWorkspace: false }
+  );
+
+  assert.deepEqual(
+    resolveTeacherAccessState({
+      role: 'teacher_admin',
+      profileStatus: 'active',
+      profileApprovalStatus: 'approved',
+      teacherStatus: 'rejected',
+      teacherApprovalStatus: 'rejected',
+    }),
+    { effectiveStatus: 'rejected', canAccessWorkspace: false }
+  );
+
+  assert.deepEqual(
+    resolveTeacherAccessState({
+      role: 'teacher_admin',
+      profileStatus: 'terminated',
+      profileApprovalStatus: 'terminated',
+    }),
+    { effectiveStatus: 'terminated', canAccessWorkspace: false }
+  );
+
+  assert.deepEqual(
+    resolveTeacherAccessState({
+      role: 'teacher_admin',
+      profileStatus: 'active',
+      profileApprovalStatus: 'approved',
+      teacherStatus: 'active',
+      teacherApprovalStatus: 'approved',
+    }),
+    { effectiveStatus: 'approved', canAccessWorkspace: true }
+  );
+
+  // Assistant is also blocked if linked teacher center is suspended
+  assert.deepEqual(
+    resolveTeacherAccessState({
+      role: 'assistant',
+      profileStatus: 'active',
+      teacherStatus: 'suspended',
+    }),
+    { effectiveStatus: 'suspended', canAccessWorkspace: false }
+  );
+});
+
+test('teacher filtering searches by name, email, phone, and approval status cleanly', () => {
+  const rows = [
+    {
+      center_name: 'سنتر الأوائل',
+      display_name: 'أ. محمود',
+      email: 'mahmoud@example.com',
+      teacher_phone: '01012345678',
+      approval_status: 'pending',
+    },
+    {
+      center_name: 'أكاديمية النخبة',
+      display_name: 'أ. سارة',
+      email: 'sara@example.com',
+      teacher_phone: '01199887766',
+      approval_status: 'approved',
+    },
+  ] as const;
+
+  assert.equal(filterTeachersBySearchAndStatus(rows, '', 'pending').length, 1);
+  assert.equal(filterTeachersBySearchAndStatus(rows, '01199', 'all')[0].display_name, 'أ. سارة');
+  assert.equal(filterTeachersBySearchAndStatus(rows, 'mahmoud@', 'pending').length, 1);
+  assert.equal(filterTeachersBySearchAndStatus(rows, 'mahmoud@', 'approved').length, 0);
+});
+
+test('effective teacher quota resolver prioritizes subscription overrides over plan defaults', () => {
+  const quotas = resolveEffectiveTeacherQuotas({
+    plan: { max_students: 100, max_groups: 10, max_assistants: 2, max_exams_per_month: 8 },
+    subscription: { custom_max_students: 250, custom_max_exams: 20 },
+    teacher: { max_exams_per_month: 12 },
+  });
+  assert.deepEqual(quotas, {
+    maxStudents: 250,
+    maxGroups: 10,
+    maxAssistants: 2,
+    maxExamsPerMonth: 20,
+  });
+});
+
 

@@ -3,13 +3,17 @@ import type { Session } from '@supabase/supabase-js';
 import { AnimatePresence, motion } from 'motion/react';
 import {
   AlertCircle,
+  BookOpen,
+  Building2,
   CheckCircle2,
   Eye,
   EyeOff,
   KeyRound,
   LogIn,
   Mail,
+  Phone,
   Send,
+  ShieldCheck,
   UserPlus,
   X,
 } from 'lucide-react';
@@ -23,6 +27,7 @@ import {
 import { validateStrongPassword } from '../lib/faslawyRules';
 
 export type AuthModalMode = 'login' | 'signup';
+type SignupAccountKind = 'teacher' | 'invite';
 
 interface GlassAuthModalProps {
   open: boolean;
@@ -42,6 +47,10 @@ export function GlassAuthModal({
   const [email, setEmail] = useState('');
   const [password, setPassword] = useState('');
   const [displayName, setDisplayName] = useState('');
+  const [signupKind, setSignupKind] = useState<SignupAccountKind>('teacher');
+  const [centerName, setCenterName] = useState('');
+  const [subject, setSubject] = useState('');
+  const [phone, setPhone] = useState('');
   const [showPassword, setShowPassword] = useState(false);
   const [submitting, setSubmitting] = useState(false);
   const [resetBusy, setResetBusy] = useState(false);
@@ -92,6 +101,10 @@ export function GlassAuthModal({
         setErrorMsg('يرجى إدخال الاسم الظاهر.');
         return;
       }
+      if (signupKind === 'teacher' && !centerName.trim()) {
+        setErrorMsg('يرجى إدخال اسم المركز التعليمي أو السنتر.');
+        return;
+      }
       const pwCheck = validateStrongPassword(password);
       if (!pwCheck.valid) {
         setErrorMsg(pwCheck.errors.join(' '));
@@ -107,12 +120,20 @@ export function GlassAuthModal({
         await onAuthenticated(session);
         onClose();
       } else {
-        const res = await signUpWithEmail(email, password, displayName);
+        const res = await signUpWithEmail(email, password, displayName, {
+          registrationType: signupKind,
+          centerName: signupKind === 'teacher' ? centerName : undefined,
+          subject: signupKind === 'teacher' ? subject : undefined,
+          phone: signupKind === 'teacher' ? phone : undefined,
+        });
+
         if (res.needsEmailConfirmation) {
           preserveNoticeOnModeChangeRef.current = true;
           setPendingConfirmEmail(email.trim());
           setSuccessMsg(
-            'تم إنشاء الحساب بنجاح. راجع بريدك الإلكتروني واضغط رابط التفعيل ثم سجّل الدخول.'
+            signupKind === 'teacher'
+              ? 'تم استلام طلبك، انتظر موافقة مالك فصلاوي. ملاحظة: إعداد تأكيد البريد الإلكتروني ما زال مفعّلاً في خادم المصادقة حالياً، لذا يلزم تأكيد الرسالة المرسلة إلى بريدك قبل تسجيل الدخول ثم انتظار موافقة المالك.'
+              : 'تم إنشاء الحساب بنجاح. راجع بريدك الإلكتروني واضغط رابط التفعيل ثم سجّل الدخول لإدخال كود الدعوة.'
           );
           onChangeMode('login');
         } else {
@@ -181,7 +202,7 @@ export function GlassAuthModal({
           onClick={(e) => {
             if (e.target === e.currentTarget) onClose();
           }}
-          className="fixed inset-0 z-50 flex items-center justify-center p-4 bg-[#010614]/75 backdrop-blur-md"
+          className="fixed inset-0 z-50 flex items-center justify-center p-4 bg-[#010614]/75 backdrop-blur-md overflow-y-auto"
           role="dialog"
           aria-modal="true"
           aria-labelledby="glass-auth-title"
@@ -192,7 +213,7 @@ export function GlassAuthModal({
             animate={{ opacity: 1, scale: 1, y: 0, filter: 'blur(0px)' }}
             exit={{ opacity: 0, scale: 0.95, y: 8, filter: 'blur(6px)' }}
             transition={{ type: 'spring', stiffness: 320, damping: 28 }}
-            className="ios-glass-modal rounded-3xl max-w-md w-full p-6 sm:p-8 text-[#F4F9FF] relative overflow-hidden"
+            className="ios-glass-modal rounded-3xl max-w-md w-full p-6 sm:p-8 text-[#F4F9FF] relative overflow-hidden my-auto max-h-[92vh] overflow-y-auto"
           >
             <div
               aria-hidden="true"
@@ -278,7 +299,7 @@ export function GlassAuthModal({
                 >
                   <div className="flex items-start gap-2.5">
                     <CheckCircle2 className="w-4 h-4 shrink-0 mt-0.5 text-sky-300" />
-                    <span>{successMsg}</span>
+                    <span className="leading-relaxed">{successMsg}</span>
                   </div>
                   {pendingConfirmEmail && (
                     <button
@@ -296,24 +317,123 @@ export function GlassAuthModal({
 
               <form onSubmit={handleSubmit} className="space-y-4">
                 {mode === 'signup' && (
-                  <div className="space-y-1.5">
-                    <label
-                      htmlFor="modal-display-name"
-                      className="block text-xs font-bold text-sky-100"
-                    >
-                      الاسم الظاهر
-                    </label>
-                    <input
-                      id="modal-display-name"
-                      type="text"
-                      autoComplete="name"
-                      value={displayName}
-                      onChange={(e) => setDisplayName(e.target.value)}
-                      placeholder="مثال: أ. محمود حسن"
-                      className="w-full min-h-[46px] px-4 py-2.5 rounded-2xl border border-sky-300/30 bg-[#06183D]/80 text-sm text-white placeholder:text-sky-200/45 focus:outline-none focus:border-sky-400 focus:ring-2 focus:ring-sky-400/40"
-                      required
-                    />
-                  </div>
+                  <>
+                    <div className="space-y-1.5">
+                      <span className="block text-xs font-bold text-sky-100">نوع التسجيل</span>
+                      <div className="grid grid-cols-2 gap-2">
+                        <button
+                          type="button"
+                          onClick={() => setSignupKind('teacher')}
+                          className={`min-h-[42px] px-3 py-2 rounded-2xl text-xs font-bold border transition-colors ${
+                            signupKind === 'teacher'
+                              ? 'bg-[#0A66FF] border-sky-300/50 text-white shadow-md shadow-blue-600/30'
+                              : 'bg-white/5 border-sky-300/20 text-sky-200/80 hover:text-white'
+                          }`}
+                        >
+                          حساب مدرس / مركز
+                        </button>
+                        <button
+                          type="button"
+                          onClick={() => setSignupKind('invite')}
+                          className={`min-h-[42px] px-3 py-2 rounded-2xl text-xs font-bold border transition-colors ${
+                            signupKind === 'invite'
+                              ? 'bg-[#0A66FF] border-sky-300/50 text-white shadow-md shadow-blue-600/30'
+                              : 'bg-white/5 border-sky-300/20 text-sky-200/80 hover:text-white'
+                          }`}
+                        >
+                          لديّ كود دعوة
+                        </button>
+                      </div>
+                    </div>
+
+                    <div className="space-y-1.5">
+                      <label
+                        htmlFor="modal-display-name"
+                        className="block text-xs font-bold text-sky-100"
+                      >
+                        الاسم الظاهر
+                      </label>
+                      <input
+                        id="modal-display-name"
+                        type="text"
+                        autoComplete="name"
+                        value={displayName}
+                        onChange={(e) => setDisplayName(e.target.value)}
+                        placeholder="مثال: أ. محمود حسن"
+                        className="w-full min-h-[46px] px-4 py-2.5 rounded-2xl border border-sky-300/30 bg-[#06183D]/80 text-sm text-white placeholder:text-sky-200/45 focus:outline-none focus:border-sky-400 focus:ring-2 focus:ring-sky-400/40"
+                        required
+                      />
+                    </div>
+
+                    {signupKind === 'teacher' && (
+                      <>
+                        <div className="space-y-1.5">
+                          <label
+                            htmlFor="modal-center-name"
+                            className="flex items-center gap-1.5 text-xs font-bold text-sky-100"
+                          >
+                            <Building2 className="w-3.5 h-3.5 text-sky-300" />
+                            <span>اسم المركز / السنتر</span>
+                          </label>
+                          <input
+                            id="modal-center-name"
+                            type="text"
+                            value={centerName}
+                            onChange={(e) => setCenterName(e.target.value)}
+                            placeholder="مثال: سنتر التفوق للرياضيات"
+                            className="w-full min-h-[46px] px-4 py-2.5 rounded-2xl border border-sky-300/30 bg-[#06183D]/80 text-sm text-white placeholder:text-sky-200/45 focus:outline-none focus:border-sky-400 focus:ring-2 focus:ring-sky-400/40"
+                            required
+                          />
+                        </div>
+
+                        <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
+                          <div className="space-y-1.5">
+                            <label
+                              htmlFor="modal-subject"
+                              className="flex items-center gap-1.5 text-xs font-bold text-sky-100"
+                            >
+                              <BookOpen className="w-3.5 h-3.5 text-sky-300" />
+                              <span>المادة / التخصص</span>
+                            </label>
+                            <input
+                              id="modal-subject"
+                              type="text"
+                              value={subject}
+                              onChange={(e) => setSubject(e.target.value)}
+                              placeholder="الرياضيات / الفيزياء"
+                              className="w-full min-h-[46px] px-3.5 py-2.5 rounded-2xl border border-sky-300/30 bg-[#06183D]/80 text-sm text-white placeholder:text-sky-200/45 focus:outline-none focus:border-sky-400 focus:ring-2 focus:ring-sky-400/40"
+                            />
+                          </div>
+
+                          <div className="space-y-1.5">
+                            <label
+                              htmlFor="modal-phone"
+                              className="flex items-center gap-1.5 text-xs font-bold text-sky-100"
+                            >
+                              <Phone className="w-3.5 h-3.5 text-sky-300" />
+                              <span>رقم الهاتف</span>
+                            </label>
+                            <input
+                              id="modal-phone"
+                              type="tel"
+                              dir="ltr"
+                              value={phone}
+                              onChange={(e) => setPhone(e.target.value)}
+                              placeholder="01012345678"
+                              className="w-full min-h-[46px] px-3.5 py-2.5 rounded-2xl border border-sky-300/30 bg-[#06183D]/80 text-sm text-white text-left placeholder:text-sky-200/45 focus:outline-none focus:border-sky-400 focus:ring-2 focus:ring-sky-400/40 font-mono-num"
+                            />
+                          </div>
+                        </div>
+
+                        <div className="p-3 rounded-2xl bg-sky-500/15 border border-sky-300/30 text-[11px] text-sky-100 leading-relaxed flex items-start gap-2">
+                          <ShieldCheck className="w-4 h-4 text-sky-300 shrink-0 mt-0.5" />
+                          <span>
+                            تبدأ جميع حسابات المدرسين الجدد بحالة انتظار مراجعة المالك، ولا يفتح النظام إلا بعد موافقة مالك فصلاوي.
+                          </span>
+                        </div>
+                      </>
+                    )}
+                  </>
                 )}
 
                 <div className="space-y-1.5">
@@ -407,7 +527,13 @@ export function GlassAuthModal({
                   ) : (
                     <>
                       <UserPlus className="w-4 h-4" />
-                      <span>{submitting ? 'جاري الإنشاء...' : 'إنشاء الحساب'}</span>
+                      <span>
+                        {submitting
+                          ? 'جاري إرسال الطلب...'
+                          : signupKind === 'teacher'
+                          ? 'إرسال طلب انضمام المدرس'
+                          : 'إنشاء حساب للانضمام بدعوة'}
+                      </span>
                     </>
                   )}
                 </motion.button>
@@ -416,7 +542,7 @@ export function GlassAuthModal({
               <div className="pt-4 border-t border-sky-200/15 text-xs text-sky-100/75 flex items-start gap-2.5">
                 <KeyRound className="w-4 h-4 text-sky-300 shrink-0 mt-0.5" />
                 <span className="leading-relaxed">
-                  لديك كود دعوة (مدرس / مساعد / طالب / ولي أمر)؟ سجّل الدخول بحسابك لتفعيل كود الدعوة مباشرة داخل البوابة.
+                  لديك كود دعوة (مساعد / طالب / ولي أمر)؟ أنشئ حساباً باختيار «لديّ كود دعوة» أو سجّل الدخول مباشرة لاسترداد الكود.
                 </span>
               </div>
             </div>
@@ -426,3 +552,4 @@ export function GlassAuthModal({
     </AnimatePresence>
   );
 }
+

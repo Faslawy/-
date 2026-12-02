@@ -35,8 +35,8 @@ export function PrintableStudentCard({
       aria-labelledby="card-modal-title"
     >
       <div className="glass-panel rounded-3xl max-w-md w-full p-6 space-y-5 bg-white">
-        <div className="flex items-center justify-between border-b border-emerald-900/10 pb-3">
-          <h2 id="card-modal-title" className="text-lg font-bold text-[#042922]">
+        <div className="flex items-center justify-between border-b border-sky-900/10 pb-3">
+          <h2 id="card-modal-title" className="text-lg font-bold text-[#041538]">
             معاينة بطاقة الطالب للطباعة
           </h2>
           <button
@@ -52,30 +52,30 @@ export function PrintableStudentCard({
         {/* Printable ID card surface: STRICTLY 3 fields only */}
         <div
           id="printable-student-card"
-          className="rounded-2xl p-6 text-white bg-gradient-to-br from-[#042922] via-[#064E3B] to-[#0252C7] shadow-xl border border-amber-400/30 space-y-5"
+          className="rounded-2xl p-6 text-white bg-gradient-to-br from-[#020B1F] via-[#0240A8] to-[#0A66FF] shadow-xl border border-sky-300/35 space-y-5"
         >
           <div className="flex items-center justify-between">
             <BrandMark size="sm" showText={false} />
-            <span className="text-xs font-bold tracking-wide text-amber-300">
+            <span className="text-xs font-bold tracking-wide text-sky-200">
               فصلاوي · بطاقة طالب
             </span>
           </div>
 
           <div className="space-y-3 pt-1">
             <div>
-              <div className="text-[11px] text-emerald-100/80">اسم الطالب</div>
+              <div className="text-[11px] text-sky-100/80">اسم الطالب</div>
               <div className="text-lg font-extrabold text-white mt-0.5">{card.studentName}</div>
             </div>
 
             <div className="grid grid-cols-2 gap-4 pt-2 border-t border-white/15">
               <div>
-                <div className="text-[11px] text-emerald-100/80">كود الطالب</div>
-                <div className="text-sm font-bold font-mono-num text-amber-300 mt-0.5">
+                <div className="text-[11px] text-sky-100/80">كود الطالب</div>
+                <div className="text-sm font-bold font-mono-num text-cyan-300 mt-0.5">
                   {card.studentCode}
                 </div>
               </div>
               <div>
-                <div className="text-[11px] text-emerald-100/80">اسم المدرس</div>
+                <div className="text-[11px] text-sky-100/80">اسم المدرس</div>
                 <div className="text-sm font-bold text-white mt-0.5">{card.teacherName}</div>
               </div>
             </div>
@@ -97,7 +97,7 @@ export function PrintableStudentCard({
           <button
             type="button"
             onClick={() => window.print()}
-            className="min-h-[44px] px-5 py-2 rounded-xl bg-emerald-700 hover:bg-emerald-800 text-white text-sm font-bold inline-flex items-center gap-2 transition-colors"
+            className="min-h-[44px] px-5 py-2 rounded-xl bg-[#0240A8] hover:bg-[#0A66FF] text-white text-sm font-bold inline-flex items-center gap-2 transition-colors"
           >
             <Printer className="w-4 h-4" />
             <span>طباعة البطاقة</span>

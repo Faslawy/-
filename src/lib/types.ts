@@ -1,5 +1,12 @@
 import type { AssistantPermissionSet, ExamType, UserRole } from './faslawyRules';
 
+export type TeacherAccountStatus =
+  | 'pending'
+  | 'approved'
+  | 'rejected'
+  | 'suspended'
+  | 'terminated';
+
 export interface ProfileRow {
   id?: string;
   user_id?: string;
@@ -10,6 +17,11 @@ export interface ProfileRow {
   email?: string | null;
   avatar_url?: string | null;
   status?: string | null;
+  approval_status?: TeacherAccountStatus | string | null;
+  rejection_reason?: string | null;
+  approved_at?: string | null;
+  approved_by?: string | null;
+  last_active_at?: string | null;
   is_active?: boolean;
   created_at?: string;
   updated_at?: string;
@@ -24,6 +36,14 @@ export interface TeacherRow {
   subject?: string | null;
   phone?: string | null;
   status?: string | null;
+  approval_status?: TeacherAccountStatus | string | null;
+  rejection_reason?: string | null;
+  approved_at?: string | null;
+  approved_by?: string | null;
+  suspended_at?: string | null;
+  terminated_at?: string | null;
+  last_active_at?: string | null;
+  max_exams_per_month?: number | null;
   is_active?: boolean;
   created_at?: string;
 }
@@ -38,6 +58,7 @@ export interface PlanRow {
   max_students?: number | null;
   max_groups?: number | null;
   max_assistants?: number | null;
+  max_exams_per_month?: number | null;
   is_active?: boolean;
   created_at?: string;
 }
@@ -49,9 +70,41 @@ export interface SubscriptionRow {
   status?: string | null;
   starts_at?: string | null;
   ends_at?: string | null;
+  updated_at?: string | null;
+  max_students?: number | null;
+  custom_max_students?: number | null;
+  custom_max_groups?: number | null;
+  custom_max_assistants?: number | null;
+  custom_max_exams?: number | null;
   created_at?: string;
   plans?: PlanRow | null;
   teachers?: TeacherRow | null;
+}
+
+export interface AdminTeacherOverviewRow {
+  teacher_id: string;
+  owner_user_id: string;
+  center_name?: string | null;
+  subject?: string | null;
+  teacher_phone?: string | null;
+  display_name?: string | null;
+  email?: string | null;
+  status?: string | null;
+  approval_status: TeacherAccountStatus;
+  rejection_reason?: string | null;
+  registered_at?: string | null;
+  approved_at?: string | null;
+  last_active_at?: string | null;
+  subscription_id?: string | null;
+  plan_id?: string | null;
+  plan_name?: string | null;
+  subscription_status?: string | null;
+  subscription_starts_at?: string | null;
+  subscription_ends_at?: string | null;
+  max_students?: number | null;
+  max_groups?: number | null;
+  max_assistants?: number | null;
+  max_exams_per_month?: number | null;
 }
 
 export interface PlatformPaymentRow {
@@ -61,6 +114,7 @@ export interface PlatformPaymentRow {
   amount_egp?: number | null;
   amount?: number | null;
   payment_method?: string | null;
+  reference?: string | null;
   reference_no?: string | null;
   status?: string | null;
   paid_at?: string | null;
@@ -70,6 +124,7 @@ export interface PlatformPaymentRow {
 export interface StudentRow {
   id: string;
   teacher_id?: string;
+  user_id?: string | null;
   profile_id?: string | null;
   student_code?: string | null;
   code?: string | null;
@@ -78,6 +133,8 @@ export interface StudentRow {
   phone?: string | null;
   guardian_phone?: string | null;
   grade?: string | null;
+  status?: string | null;
+  notes?: string | null;
   is_active?: boolean;
   created_at?: string;
 }
@@ -88,9 +145,11 @@ export interface GroupRow {
   name: string;
   subject?: string | null;
   grade?: string | null;
+  capacity?: number | null;
   monthly_fee_egp?: number | null;
   session_fee_egp?: number | null;
   max_capacity?: number | null;
+  status?: string | null;
   is_active?: boolean;
   created_at?: string;
 }
@@ -107,6 +166,7 @@ export interface GroupScheduleRow {
 export interface GroupSessionRow {
   id: string;
   group_id: string;
+  teacher_id?: string | null;
   session_date?: string | null;
   topic?: string | null;
   status?: string | null;
@@ -116,6 +176,7 @@ export interface GroupSessionRow {
 export interface AttendanceRow {
   id: string;
   student_id: string;
+  teacher_id?: string | null;
   group_id?: string | null;
   session_id?: string | null;
   status?: string | null;
@@ -127,9 +188,11 @@ export interface AttendanceRow {
 export interface StudentQrTokenRow {
   id: string;
   student_id: string;
-  token: string;
+  teacher_id?: string | null;
+  token?: string;
   expires_at?: string | null;
   is_active?: boolean;
+  revoked_at?: string | null;
   created_at?: string;
 }
 
@@ -139,6 +202,7 @@ export interface StudentChargeRow {
   teacher_id?: string;
   group_id?: string | null;
   title?: string | null;
+  charge_type?: string | null;
   description?: string | null;
   amount_egp?: number | null;
   amount?: number | null;
@@ -209,12 +273,16 @@ export interface ExamScoreRow {
 export interface PortalInviteRow {
   id: string;
   teacher_id?: string | null;
-  role: UserRole;
+  role?: UserRole;
   invite_code?: string | null;
+  invite_code_hash?: string | null;
   token?: string | null;
   student_id?: string | null;
   expires_at?: string | null;
   redeemed_at?: string | null;
+  redeemed_by?: string | null;
+  revoked_at?: string | null;
+  created_by?: string | null;
   created_at?: string;
 }
 
@@ -250,9 +318,12 @@ export interface NotificationRow {
 export interface AuditLogRow {
   id: string;
   actor_id?: string | null;
+  actor_role?: string | null;
   action?: string | null;
+  entity?: string | null;
   entity_type?: string | null;
   entity_id?: string | null;
+  metadata?: Record<string, unknown> | null;
   details?: Record<string, unknown> | null;
   created_at?: string;
 }
@@ -274,6 +345,14 @@ export interface AuthSessionContext {
   teacherId: string | null;
   teacherDisplayName: string;
   assistantPermissions: AssistantPermissionSet | null;
+  accountApprovalStatus: TeacherAccountStatus;
+  rejectionReason: string | null;
+  canAccessWorkspace: boolean;
+  pendingTeacherDraft?: {
+    centerName?: string | null;
+    subject?: string | null;
+    phone?: string | null;
+  } | null;
 }
 
 export interface PublicConfig {

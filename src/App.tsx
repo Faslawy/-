@@ -6,6 +6,7 @@ import { GuardianPortalView } from './components/GuardianPortalView';
 import { InviteOnboardingView } from './components/InviteOnboardingView';
 import { StudentPortalView } from './components/StudentPortalView';
 import { SuperAdminView } from './components/SuperAdminView';
+import { TeacherStatusGateView } from './components/TeacherStatusGateView';
 import { BrandMark } from './components/BrandMark';
 import { getSupabaseRuntime } from './lib/supabaseClient';
 import { loadAuthSessionContext, signOutUser } from './lib/supabaseService';
@@ -13,6 +14,7 @@ import type { AuthSessionContext } from './lib/types';
 
 export default function App() {
   const [booting, setBooting] = useState(true);
+  const [gateRefreshing, setGateRefreshing] = useState(false);
   const [bootError, setBootError] = useState<string | null>(null);
   const [sessionCtx, setSessionCtx] = useState<AuthSessionContext | null>(null);
   const [isOnline, setIsOnline] = useState<boolean>(() =>
@@ -94,6 +96,15 @@ export default function App() {
     }
   };
 
+  const handleGateRefresh = async () => {
+    setGateRefreshing(true);
+    try {
+      await refreshSession();
+    } finally {
+      setGateRefreshing(false);
+    }
+  };
+
   if (booting) {
     return (
       <div className="min-h-screen flex items-center justify-center p-6 bg-[#020B1F] text-[#F4F9FF]">
@@ -130,6 +141,20 @@ export default function App() {
     return <AuthScreen onAuthenticated={applySession} />;
   }
 
+  if (sessionCtx.pendingTeacherDraft) {
+    return (
+      <TeacherStatusGateView
+        status="pending"
+        displayName={sessionCtx.teacherDisplayName}
+        centerName={sessionCtx.pendingTeacherDraft.centerName}
+        email={sessionCtx.email}
+        refreshing={gateRefreshing}
+        onRefresh={() => void handleGateRefresh()}
+        onSignOut={handleSignOut}
+      />
+    );
+  }
+
   const role = sessionCtx.profile?.role ?? null;
 
   if (!role) {
@@ -153,6 +178,22 @@ export default function App() {
   }
 
   if (role === 'teacher_admin' || role === 'assistant') {
+    if (!sessionCtx.canAccessWorkspace) {
+      return (
+        <TeacherStatusGateView
+          status={sessionCtx.accountApprovalStatus}
+          displayName={sessionCtx.teacherDisplayName}
+          centerName={sessionCtx.teacher?.center_name}
+          email={sessionCtx.email}
+          rejectionReason={sessionCtx.rejectionReason}
+          isAssistant={role === 'assistant'}
+          refreshing={gateRefreshing}
+          onRefresh={() => void handleGateRefresh()}
+          onSignOut={handleSignOut}
+        />
+      );
+    }
+
     return (
       <CenterWorkspace
         session={sessionCtx}

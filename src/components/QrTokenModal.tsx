@@ -27,7 +27,7 @@ export function QrTokenModal({
     QRCode.toDataURL(tokenValue, {
       width: 240,
       margin: 2,
-      color: { dark: '#042922', light: '#FFFFFF' },
+      color: { dark: '#0240A8', light: '#FFFFFF' },
     })
       .then((url) => {
         if (active) setDataUrl(url);
@@ -58,10 +58,10 @@ export function QrTokenModal({
       aria-labelledby="qr-modal-title"
     >
       <div className="glass-panel rounded-3xl max-w-sm w-full p-6 space-y-4 bg-white">
-        <div className="flex items-center justify-between border-b border-emerald-900/10 pb-3">
+        <div className="flex items-center justify-between border-b border-sky-900/10 pb-3">
           <div className="flex items-center gap-2">
-            <QrCode className="w-5 h-5 text-emerald-700" />
-            <h2 id="qr-modal-title" className="text-base font-bold text-[#042922]">
+            <QrCode className="w-5 h-5 text-[#0240A8]" />
+            <h2 id="qr-modal-title" className="text-base font-bold text-[#041538]">
               رمز الحضور الرقمي داخل التطبيق
             </h2>
           </div>
@@ -76,10 +76,10 @@ export function QrTokenModal({
         </div>
 
         <div className="text-sm text-slate-700">
-          الطالب: <span className="font-bold text-[#042922]">{studentName}</span>
+          الطالب: <span className="font-bold text-[#041538]">{studentName}</span>
         </div>
 
-        <div className="flex flex-col items-center justify-center p-5 rounded-2xl border border-emerald-900/15 bg-emerald-50/40 min-h-[240px]">
+        <div className="flex flex-col items-center justify-center p-5 rounded-2xl border border-sky-200 bg-sky-50/50 min-h-[240px]">
           {dataUrl ? (
             <img
               src={dataUrl}
@@ -108,7 +108,7 @@ export function QrTokenModal({
               type="button"
               disabled={busy}
               onClick={handleGenerate}
-              className="min-h-[44px] px-4 py-2 rounded-xl bg-emerald-700 hover:bg-emerald-800 disabled:opacity-60 text-white text-sm font-bold inline-flex items-center gap-2"
+              className="min-h-[44px] px-4 py-2 rounded-xl bg-[#0240A8] hover:bg-[#0A66FF] disabled:opacity-60 text-white text-sm font-bold inline-flex items-center gap-2"
             >
               <RefreshCw className={`w-4 h-4 ${busy ? 'animate-spin' : ''}`} />
               <span>{tokenValue ? 'تحديث الرمز' : 'إنشاء رمز حضور'}</span>

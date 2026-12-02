@@ -5,13 +5,17 @@ import {
   isAllowedExamType,
   isValidRole,
   parsePlanPresentation,
+  resolveEffectiveTeacherQuotas,
+  resolveTeacherAccessState,
   translateSupabaseError,
   validatePaymentReversal,
   type AssistantPermissionSet,
   type ExamType,
+  type TeacherApprovalStatus,
   type UserRole,
 } from './faslawyRules';
 import type {
+  AdminTeacherOverviewRow,
   AttendanceRow,
   AuditLogRow,
   AuthSessionContext,
@@ -35,6 +39,7 @@ import type {
   StudentQrTokenRow,
   StudentRow,
   SubscriptionRow,
+  TeacherAccountStatus,
   TeacherRow,
 } from './types';
 
@@ -124,24 +129,165 @@ export async function signInWithEmail(
   return data.session;
 }
 
+export interface SignUpTeacherOptions {
+  registrationType?: 'teacher' | 'invite';
+  centerName?: string;
+  subject?: string;
+  phone?: string;
+}
+
+export async function submitTeacherRegistration(input: {
+  displayName?: string;
+  centerName: string;
+  subject?: string | null;
+  phone?: string | null;
+}): Promise<string | null> {
+  const sb = await client();
+  const { data: sessionRes } = await sb.auth.getSession();
+  const sessionUser = sessionRes.session?.user;
+  if (!sessionUser) return null;
+
+  const centerName =
+    input.centerName.trim() || input.displayName?.trim() || 'مركز تعليمي جديد';
+  const displayName = input.displayName?.trim() || centerName;
+  const subject = input.subject?.trim() || null;
+  const phone = input.phone?.trim() || null;
+
+  const { data, error } = await sb.rpc('submit_teacher_registration', {
+    p_center_name: centerName,
+    p_subject: subject,
+    p_phone: phone,
+    p_display_name: displayName,
+  });
+
+  if (!error) {
+    return (data as string | null) ?? null;
+  }
+
+  // Fallback before migration 010 is executed on live DB: strictly create ONLY pending records
+  if (error.code === 'PGRST202') {
+    const { data: existingProfile } = await sb
+      .from('profiles')
+      .select('user_id, role')
+      .eq('user_id', sessionUser.id)
+      .maybeSingle();
+
+    if (
+      existingProfile &&
+      (existingProfile as { role?: string }).role === 'super_admin'
+    ) {
+      return null;
+    }
+
+    if (!existingProfile) {
+      const { error: pErr } = await sb.from('profiles').insert({
+        user_id: sessionUser.id,
+        role: 'teacher_admin',
+        display_name: displayName,
+        phone,
+        email: sessionUser.email || null,
+        status: 'pending',
+        approval_status: 'pending',
+      });
+      if (pErr?.code === '42703') {
+        await sb.from('profiles').insert({
+          user_id: sessionUser.id,
+          role: 'teacher_admin',
+          display_name: displayName,
+          status: 'pending',
+        });
+      }
+    }
+
+    const { data: existingTeacher } = await sb
+      .from('teachers')
+      .select('id')
+      .eq('owner_user_id', sessionUser.id)
+      .maybeSingle();
+
+    if (existingTeacher) {
+      return (existingTeacher as { id: string }).id;
+    }
+
+    const { data: insertedTeacher, error: tErr } = await sb
+      .from('teachers')
+      .insert({
+        owner_user_id: sessionUser.id,
+        center_name: centerName,
+        subject,
+        phone,
+        status: 'pending',
+        approval_status: 'pending',
+      })
+      .select('id')
+      .maybeSingle();
+
+    if (tErr?.code === '42703') {
+      const { data: legacyTeacher } = await sb
+        .from('teachers')
+        .insert({
+          owner_user_id: sessionUser.id,
+          center_name: centerName,
+          subject,
+          status: 'pending',
+        })
+        .select('id')
+        .maybeSingle();
+      return (legacyTeacher as { id?: string } | null)?.id ?? null;
+    }
+
+    return (insertedTeacher as { id?: string } | null)?.id ?? null;
+  }
+
+  return null;
+}
+
 export async function signUpWithEmail(
   email: string,
   password: string,
-  displayName: string
-): Promise<{ needsEmailConfirmation: boolean; session: Session | null }> {
+  displayName: string,
+  options?: SignUpTeacherOptions
+): Promise<{
+  needsEmailConfirmation: boolean;
+  session: Session | null;
+  registrationType: 'teacher' | 'invite';
+}> {
   const sb = await client();
+  const registrationType: 'teacher' | 'invite' = options?.registrationType ?? 'teacher';
+  const cleanDisplayName = displayName.trim();
+  const cleanCenterName = options?.centerName?.trim() || cleanDisplayName;
+  const cleanSubject = options?.subject?.trim() || null;
+  const cleanPhone = options?.phone?.trim() || null;
+
   const { data, error } = await sb.auth.signUp({
     email: email.trim(),
     password,
     options: {
-      data: { display_name: displayName.trim() },
+      data: {
+        display_name: cleanDisplayName,
+        registration_type: registrationType,
+        center_name: cleanCenterName,
+        subject: cleanSubject,
+        phone: cleanPhone,
+      },
       emailRedirectTo: typeof window !== 'undefined' ? window.location.origin : undefined,
     },
   });
   if (error) throw new Error(translateSupabaseError(error));
+
+  if (data.session && registrationType === 'teacher') {
+    await submitTeacherRegistration({
+      displayName: cleanDisplayName,
+      centerName: cleanCenterName,
+      subject: cleanSubject,
+      phone: cleanPhone,
+    }).catch(() => undefined);
+  }
+
   return {
     needsEmailConfirmation: !data.session,
     session: data.session ?? null,
+    registrationType,
   };
 }
 
@@ -194,8 +340,8 @@ export async function loadAuthSessionContext(
   if (!session?.user) return null;
 
   const user = session.user;
+  const meta = (user.user_metadata || {}) as Record<string, unknown>;
 
-  // Query own profile via RLS (live schema uses user_id; fallback to id if needed)
   let profile: ProfileRow | null = null;
   const { data: byUserIdData, error: byUserIdErr } = await sb
     .from('profiles')
@@ -221,6 +367,39 @@ export async function loadAuthSessionContext(
     profile = (byUserIdData as ProfileRow | null) ?? null;
   }
 
+  // If user registered as teacher and now has an authenticated session but no profile yet, submit pending registration cleanly
+  if (!profile && meta.registration_type === 'teacher') {
+    await submitTeacherRegistration({
+      displayName: typeof meta.display_name === 'string' ? meta.display_name : undefined,
+      centerName:
+        typeof meta.center_name === 'string'
+          ? meta.center_name
+          : typeof meta.display_name === 'string'
+          ? meta.display_name
+          : 'مركز تعليمي جديد',
+      subject: typeof meta.subject === 'string' ? meta.subject : null,
+      phone: typeof meta.phone === 'string' ? meta.phone : null,
+    }).catch(() => undefined);
+
+    const { data: refreshedProfile } = await sb
+      .from('profiles')
+      .select('*')
+      .eq('user_id', user.id)
+      .maybeSingle();
+    profile = (refreshedProfile as ProfileRow | null) ?? null;
+  }
+
+  if (profile) {
+    void sb
+      .from('profiles')
+      .update({ last_active_at: new Date().toISOString() })
+      .eq('user_id', user.id)
+      .then(
+        () => undefined,
+        () => undefined
+      );
+  }
+
   const role: UserRole | null = profile && isValidRole(profile.role) ? profile.role : null;
 
   let teacher: TeacherRow | null = null;
@@ -233,13 +412,29 @@ export async function loadAuthSessionContext(
       .select('*')
       .eq('owner_user_id', user.id)
       .maybeSingle();
+
     if (tErr?.code === '42703') {
-      const { data: fallbackTeacher } = await sb.from('teachers').select('*').limit(1).maybeSingle();
+      const { data: fallbackTeacher } = await sb
+        .from('teachers')
+        .select('*')
+        .eq('user_id', user.id)
+        .maybeSingle();
       teacher = (fallbackTeacher as TeacherRow | null) ?? null;
     } else {
       teacher = (tData as TeacherRow | null) ?? null;
     }
     teacherId = teacher?.id ?? null;
+
+    if (teacher?.id) {
+      void sb
+        .from('teachers')
+        .update({ last_active_at: new Date().toISOString() })
+        .eq('id', teacher.id)
+        .then(
+          () => undefined,
+          () => undefined
+        );
+    }
   } else if (role === 'assistant') {
     const { data: memberData } = await sb
       .from('tenant_members')
@@ -247,7 +442,7 @@ export async function loadAuthSessionContext(
       .eq('user_id', user.id)
       .maybeSingle();
 
-    const memberRow = memberData as { id?: string; teacher_id?: string } | null;
+    const memberRow = memberData as { id?: string; teacher_id?: string; status?: string } | null;
     teacherId = memberRow?.teacher_id ?? null;
 
     if (memberRow?.id) {
@@ -279,10 +474,31 @@ export async function loadAuthSessionContext(
     }
   }
 
+  const pendingTeacherDraft =
+    !profile && meta.registration_type === 'teacher'
+      ? {
+          centerName:
+            (typeof meta.center_name === 'string' && meta.center_name) ||
+            (typeof meta.display_name === 'string' && meta.display_name) ||
+            null,
+          subject: typeof meta.subject === 'string' ? meta.subject : null,
+          phone: typeof meta.phone === 'string' ? meta.phone : null,
+        }
+      : null;
+
+  const access = resolveTeacherAccessState({
+    role,
+    profileStatus: profile?.status,
+    profileApprovalStatus: profile?.approval_status,
+    teacherStatus: teacher?.status,
+    teacherApprovalStatus: teacher?.approval_status,
+  });
+
   const teacherDisplayName =
     profile?.display_name ||
     profile?.full_name ||
     teacher?.center_name ||
+    (typeof meta.display_name === 'string' ? meta.display_name : '') ||
     user.email ||
     'المدرس';
 
@@ -294,6 +510,10 @@ export async function loadAuthSessionContext(
     teacherId,
     teacherDisplayName,
     assistantPermissions,
+    accountApprovalStatus: pendingTeacherDraft ? 'pending' : access.effectiveStatus,
+    rejectionReason: teacher?.rejection_reason ?? profile?.rejection_reason ?? null,
+    canAccessWorkspace: pendingTeacherDraft ? false : access.canAccessWorkspace,
+    pendingTeacherDraft,
   };
 }
 
@@ -531,12 +751,179 @@ export async function rpcReversePaymentAtomic(input: {
 }
 
 // ==========================================
-// Super Admin CRUD
+// Super Admin Teacher Approvals, Quotas & CRUD
 // ==========================================
+
+function mergeTeacherOverviewFallback(
+  teachers: TeacherRow[],
+  profiles: ProfileRow[],
+  subscriptions: SubscriptionRow[],
+  plans: PlanRow[]
+): AdminTeacherOverviewRow[] {
+  const planMap = new Map(plans.map((p) => [p.id, p]));
+  const profileByUserId = new Map<string, ProfileRow>();
+  for (const pr of profiles) {
+    if (pr.user_id) profileByUserId.set(pr.user_id, pr);
+  }
+
+  return teachers.map((t) => {
+    const ownerUid = t.owner_user_id || t.user_id || '';
+    const profile = ownerUid ? profileByUserId.get(ownerUid) : undefined;
+    const sub = subscriptions.find((s) => s.teacher_id === t.id) || null;
+    const plan = sub?.plan_id ? planMap.get(sub.plan_id) || null : null;
+    const quotas = resolveEffectiveTeacherQuotas({ plan, subscription: sub, teacher: t });
+    const access = resolveTeacherAccessState({
+      role: 'teacher_admin',
+      profileStatus: profile?.status,
+      profileApprovalStatus: profile?.approval_status,
+      teacherStatus: t.status,
+      teacherApprovalStatus: t.approval_status,
+    });
+
+    return {
+      teacher_id: t.id,
+      owner_user_id: ownerUid,
+      center_name: t.center_name ?? null,
+      subject: t.subject ?? null,
+      teacher_phone: t.phone ?? profile?.phone ?? null,
+      display_name: profile?.display_name ?? profile?.full_name ?? null,
+      email: profile?.email ?? null,
+      status: t.status ?? profile?.status ?? null,
+      approval_status: access.effectiveStatus as TeacherAccountStatus,
+      rejection_reason: t.rejection_reason ?? profile?.rejection_reason ?? null,
+      registered_at: t.created_at ?? profile?.created_at ?? null,
+      approved_at: t.approved_at ?? profile?.approved_at ?? null,
+      last_active_at: t.last_active_at ?? profile?.last_active_at ?? null,
+      subscription_id: sub?.id ?? null,
+      plan_id: sub?.plan_id ?? null,
+      plan_name: plan?.name ?? null,
+      subscription_status: sub?.status ?? null,
+      subscription_starts_at: sub?.starts_at ?? null,
+      subscription_ends_at: sub?.ends_at ?? null,
+      max_students: quotas.maxStudents,
+      max_groups: quotas.maxGroups,
+      max_assistants: quotas.maxAssistants,
+      max_exams_per_month: quotas.maxExamsPerMonth,
+    };
+  });
+}
+
+export async function fetchAdminTeachersOverview(): Promise<AdminTeacherOverviewRow[]> {
+  const sb = await client();
+  const { data, error } = await sb.rpc('admin_list_teachers_overview');
+  if (!error && Array.isArray(data)) {
+    return (data as AdminTeacherOverviewRow[]).map((row) => ({
+      ...row,
+      approval_status: (row.approval_status || 'pending') as TeacherAccountStatus,
+    }));
+  }
+
+  // Fallback before migration 010 RPC is deployed
+  const [teachersRes, profilesRes, subsRes, plansRes] = await Promise.all([
+    sb.from('teachers').select('*').order('created_at', { ascending: false }),
+    sb.from('profiles').select('*').eq('role', 'teacher_admin'),
+    sb.from('subscriptions').select('*').order('starts_at', { ascending: false }),
+    sb.from('plans').select('*'),
+  ]);
+
+  return mergeTeacherOverviewFallback(
+    (teachersRes.data || []) as TeacherRow[],
+    (profilesRes.data || []) as ProfileRow[],
+    (subsRes.data || []) as SubscriptionRow[],
+    (plansRes.data || []) as PlanRow[]
+  );
+}
+
+export type TeacherAdminDecision =
+  | 'approve'
+  | 'reject'
+  | 'suspend'
+  | 'reactivate'
+  | 'terminate';
+
+export async function reviewTeacherApplication(input: {
+  teacherId: string;
+  decision: TeacherAdminDecision;
+  reason?: string;
+}): Promise<void> {
+  const sb = await ensureActiveAuthenticatedSession();
+  const cleanReason = input.reason?.trim() || null;
+
+  if (input.decision === 'reject' && !cleanReason) {
+    throw new Error('يرجى كتابة سبب الرفض ليظهر للمدرس بوضوح.');
+  }
+
+  const { error } = await sb.rpc('admin_review_teacher_application', {
+    p_teacher_id: input.teacherId,
+    p_decision: input.decision,
+    p_reason: cleanReason,
+  });
+
+  if (!error) return;
+
+  if (error.code === 'PGRST202') {
+    throw new Error(
+      'وظيفة اعتماد/إيقاف المدرسين تعتمد على ترحيل قاعدة البيانات رقم 010. يرجى تشغيل ملف 010_teacher_approval_and_admin_controls.sql في Supabase SQL Editor.'
+    );
+  }
+
+  throw new Error(translateSupabaseError(error));
+}
+
+export async function manageTeacherSubscription(input: {
+  teacherId: string;
+  planId: string;
+  durationDays?: number;
+  status?: string;
+  maxStudents?: number | null;
+  maxGroups?: number | null;
+  maxAssistants?: number | null;
+  maxExamsPerMonth?: number | null;
+}): Promise<void> {
+  const sb = await ensureActiveAuthenticatedSession();
+  const durationDays = Math.max(1, Math.round(Number(input.durationDays ?? 30)));
+  const status = (input.status || 'active').trim();
+
+  const toIntOrNull = (val: number | null | undefined) =>
+    val === null || val === undefined || !Number.isFinite(Number(val))
+      ? null
+      : Math.max(0, Math.round(Number(val)));
+
+  const { error } = await sb.rpc('admin_manage_teacher_subscription', {
+    p_teacher_id: input.teacherId,
+    p_plan_id: input.planId,
+    p_duration_days: durationDays,
+    p_status: status,
+    p_max_students: toIntOrNull(input.maxStudents),
+    p_max_groups: toIntOrNull(input.maxGroups),
+    p_max_assistants: toIntOrNull(input.maxAssistants),
+    p_max_exams: toIntOrNull(input.maxExamsPerMonth),
+  });
+
+  if (!error) return;
+
+  if (error.code === 'PGRST202') {
+    const startsAt = new Date();
+    const endsAt = new Date(startsAt.getTime() + durationDays * 24 * 60 * 60 * 1000);
+    const { error: legacyErr } = await sb.from('subscriptions').insert({
+      teacher_id: input.teacherId,
+      plan_id: input.planId,
+      status,
+      starts_at: startsAt.toISOString(),
+      ends_at: endsAt.toISOString(),
+      max_students: toIntOrNull(input.maxStudents),
+    });
+    if (legacyErr) throw new Error(translateSupabaseError(legacyErr));
+    return;
+  }
+
+  throw new Error(translateSupabaseError(error));
+}
 
 export async function fetchSuperAdminDashboardData(): Promise<{
   plans: PlanRow[];
   teachers: TeacherRow[];
+  teacherOverview: AdminTeacherOverviewRow[];
   subscriptions: SubscriptionRow[];
   platformPayments: PlatformPaymentRow[];
   invites: PortalInviteRow[];
@@ -544,16 +931,25 @@ export async function fetchSuperAdminDashboardData(): Promise<{
   notifications: NotificationRow[];
 }> {
   const sb = await client();
-  const [plansRes, teachersRes, subsRes, payRes, invRes, auditRes, notifRes] =
-    await Promise.all([
-      sb.from('plans').select('*').order('created_at', { ascending: false }),
-      sb.from('teachers').select('*').order('created_at', { ascending: false }),
-      sb.from('subscriptions').select('*').order('created_at', { ascending: false }),
-      sb.from('platform_payments').select('*').order('created_at', { ascending: false }),
-      sb.from('portal_invites').select('*').order('created_at', { ascending: false }),
-      sb.from('audit_logs').select('*').order('created_at', { ascending: false }).limit(50),
-      sb.from('notifications').select('*').order('created_at', { ascending: false }).limit(30),
-    ]);
+  const [
+    plansRes,
+    teachersRes,
+    subsRes,
+    payRes,
+    invRes,
+    auditRes,
+    notifRes,
+    teacherOverview,
+  ] = await Promise.all([
+    sb.from('plans').select('*').order('created_at', { ascending: false }),
+    sb.from('teachers').select('*').order('created_at', { ascending: false }),
+    sb.from('subscriptions').select('*').order('starts_at', { ascending: false }),
+    sb.from('platform_payments').select('*').order('paid_at', { ascending: false }),
+    sb.from('portal_invites').select('*').order('created_at', { ascending: false }),
+    sb.from('audit_logs').select('*').order('created_at', { ascending: false }).limit(80),
+    sb.from('notifications').select('*').order('created_at', { ascending: false }).limit(30),
+    fetchAdminTeachersOverview().catch(() => []),
+  ]);
 
   if (plansRes.error) {
     throw new Error(translateSupabaseError(plansRes.error));
@@ -562,6 +958,7 @@ export async function fetchSuperAdminDashboardData(): Promise<{
   return {
     plans: (plansRes.data || []) as PlanRow[],
     teachers: (teachersRes.data || []) as TeacherRow[],
+    teacherOverview,
     subscriptions: (subsRes.data || []) as SubscriptionRow[],
     platformPayments: (payRes.data || []) as PlatformPaymentRow[],
     invites: (invRes.data || []) as PortalInviteRow[],
@@ -579,6 +976,7 @@ export interface PlanUpsertInput {
   maxStudents: number;
   maxGroups: number;
   maxAssistants: number;
+  maxExamsPerMonth?: number | null;
   isActive: boolean;
 }
 
@@ -607,7 +1005,7 @@ function validateAndSerializePlanInput(input: PlanUpsertInput) {
     throw new Error('حد المساعدين يجب أن يكون صفراً أو أكثر.');
   }
 
-  return {
+  const basePayload = {
     name,
     description: encodePlanDescriptionWithDiscount(input.description, discount),
     price_egp: Math.round(input.priceEgp * 100) / 100,
@@ -617,6 +1015,20 @@ function validateAndSerializePlanInput(input: PlanUpsertInput) {
     max_assistants: Math.round(input.maxAssistants),
     is_active: Boolean(input.isActive),
   };
+
+  if (
+    input.maxExamsPerMonth !== null &&
+    input.maxExamsPerMonth !== undefined &&
+    Number.isFinite(Number(input.maxExamsPerMonth)) &&
+    Number(input.maxExamsPerMonth) >= 0
+  ) {
+    return {
+      ...basePayload,
+      max_exams_per_month: Math.round(Number(input.maxExamsPerMonth)),
+    };
+  }
+
+  return basePayload;
 }
 
 async function ensureActiveAuthenticatedSession() {
@@ -632,14 +1044,34 @@ export async function createPlan(input: PlanUpsertInput): Promise<void> {
   const sb = await ensureActiveAuthenticatedSession();
   const payload = validateAndSerializePlanInput(input);
   const { error } = await sb.from('plans').insert(payload);
-  if (error) throw new Error(translateSupabaseError(error));
+  if (error) {
+    if (error.code === '42703' && 'max_exams_per_month' in payload) {
+      const { max_exams_per_month: _ignored, ...basePayload } = payload as typeof payload & {
+        max_exams_per_month?: number;
+      };
+      const { error: retryErr } = await sb.from('plans').insert(basePayload);
+      if (retryErr) throw new Error(translateSupabaseError(retryErr));
+      return;
+    }
+    throw new Error(translateSupabaseError(error));
+  }
 }
 
 export async function updatePlan(planId: string, input: PlanUpsertInput): Promise<void> {
   const sb = await ensureActiveAuthenticatedSession();
   const payload = validateAndSerializePlanInput(input);
   const { error } = await sb.from('plans').update(payload).eq('id', planId);
-  if (error) throw new Error(translateSupabaseError(error));
+  if (error) {
+    if (error.code === '42703' && 'max_exams_per_month' in payload) {
+      const { max_exams_per_month: _ignored, ...basePayload } = payload as typeof payload & {
+        max_exams_per_month?: number;
+      };
+      const { error: retryErr } = await sb.from('plans').update(basePayload).eq('id', planId);
+      if (retryErr) throw new Error(translateSupabaseError(retryErr));
+      return;
+    }
+    throw new Error(translateSupabaseError(error));
+  }
 }
 
 export async function togglePlanActive(planId: string, isActive: boolean): Promise<void> {
@@ -716,13 +1148,11 @@ export async function assignSubscription(input: {
   planId: string;
   status: string;
 }): Promise<void> {
-  const sb = await client();
-  const { error } = await sb.from('subscriptions').insert({
-    teacher_id: input.teacherId,
-    plan_id: input.planId,
-    status: input.status || 'active',
+  return manageTeacherSubscription({
+    teacherId: input.teacherId,
+    planId: input.planId,
+    status: input.status,
   });
-  if (error) throw new Error(translateSupabaseError(error));
 }
 
 // ==========================================
@@ -770,24 +1200,24 @@ export async function fetchCenterWorkspaceData(): Promise<{
     cardTemplatesRes,
     subsRes,
   ] = await Promise.all([
-    sb.from('students').select('*').order('created_at', { ascending: false }),
+    sb.from('students').select('*'),
     sb.from('groups').select('*').order('created_at', { ascending: false }),
     sb.from('group_schedules').select('*'),
     sb.from('group_sessions').select('*').order('session_date', { ascending: false }).limit(50),
-    sb.from('attendance').select('*').order('created_at', { ascending: false }).limit(100),
-    sb.from('student_qr_tokens').select('*').order('created_at', { ascending: false }),
+    sb.from('attendance').select('*').limit(100),
+    sb.from('student_qr_tokens').select('*'),
     sb.from('student_charges').select('*').order('created_at', { ascending: false }).limit(100),
-    sb.from('payments').select('*').order('created_at', { ascending: false }).limit(100),
+    sb.from('payments').select('*').order('paid_at', { ascending: false }).limit(100),
     sb.from('expenses').select('*').order('created_at', { ascending: false }).limit(80),
-    sb.from('daily_closures').select('*').order('created_at', { ascending: false }).limit(30),
+    sb.from('daily_closures').select('*').order('closure_date', { ascending: false }).limit(30),
     sb.from('exams').select('*').order('created_at', { ascending: false }),
-    sb.from('exam_scores').select('*').order('created_at', { ascending: false }).limit(150),
+    sb.from('exam_scores').select('*').limit(150),
     sb.from('portal_invites').select('*').order('created_at', { ascending: false }),
-    sb.from('guardian_links').select('*').order('created_at', { ascending: false }),
-    sb.from('message_templates').select('*').order('created_at', { ascending: false }),
+    sb.from('guardian_links').select('*'),
+    sb.from('message_templates').select('*'),
     sb.from('notifications').select('*').order('created_at', { ascending: false }).limit(30),
-    sb.from('card_templates').select('*').order('created_at', { ascending: false }),
-    sb.from('subscriptions').select('*, plans(*)').order('created_at', { ascending: false }).limit(5),
+    sb.from('card_templates').select('*'),
+    sb.from('subscriptions').select('*, plans(*)').order('starts_at', { ascending: false }).limit(5),
   ]);
 
   return {
@@ -823,7 +1253,17 @@ export async function createGroupSession(input: {
     session_date: input.sessionDate,
     topic: input.topic?.trim() || null,
   });
-  if (error) throw new Error(translateSupabaseError(error));
+  if (error) {
+    if (error.code === '42703') {
+      const { error: retryErr } = await sb.from('group_sessions').insert({
+        group_id: input.groupId,
+        session_date: input.sessionDate,
+      });
+      if (retryErr) throw new Error(translateSupabaseError(retryErr));
+      return;
+    }
+    throw new Error(translateSupabaseError(error));
+  }
 }
 
 export async function createStudentCharge(input: {
@@ -892,7 +1332,23 @@ export async function createDailyClosure(input: {
     net_cash_egp: input.totalIncomeEgp - input.totalExpensesEgp,
     notes: input.notes?.trim() || null,
   });
-  if (error) throw new Error(translateSupabaseError(error));
+  if (error) {
+    if (error.code === '42703') {
+      const summaryNote =
+        input.notes?.trim() ||
+        `إيراد: ${input.totalIncomeEgp} | مصروف: ${input.totalExpensesEgp} | صافي: ${
+          input.totalIncomeEgp - input.totalExpensesEgp
+        }`;
+      const { error: retryErr } = await sb.from('daily_closures').insert({
+        teacher_id: input.teacherId || undefined,
+        closure_date: input.closureDate,
+        notes: summaryNote,
+      });
+      if (retryErr) throw new Error(translateSupabaseError(retryErr));
+      return;
+    }
+    throw new Error(translateSupabaseError(error));
+  }
 }
 
 export async function recordExamScore(input: {
@@ -908,7 +1364,18 @@ export async function recordExamScore(input: {
     score: input.score,
     notes: input.notes?.trim() || null,
   });
-  if (error) throw new Error(translateSupabaseError(error));
+  if (error) {
+    if (error.code === '42703') {
+      const { error: retryErr } = await sb.from('exam_scores').insert({
+        exam_id: input.examId,
+        student_id: input.studentId,
+        score: input.score,
+      });
+      if (retryErr) throw new Error(translateSupabaseError(retryErr));
+      return;
+    }
+    throw new Error(translateSupabaseError(error));
+  }
 }
 
 export async function generateStudentQrToken(studentId: string): Promise<void> {
@@ -919,7 +1386,17 @@ export async function generateStudentQrToken(studentId: string): Promise<void> {
     token,
     is_active: true,
   });
-  if (error) throw new Error(translateSupabaseError(error));
+  if (error) {
+    if (error.code === '42703') {
+      const { error: retryErr } = await sb.from('student_qr_tokens').insert({
+        student_id: studentId,
+        is_active: true,
+      });
+      if (retryErr) throw new Error(translateSupabaseError(retryErr));
+      return;
+    }
+    throw new Error(translateSupabaseError(error));
+  }
 }
 
 // ==========================================
@@ -940,10 +1417,10 @@ export async function fetchStudentPortalData(): Promise<{
   const [stuRes, grpRes, attRes, chgRes, payRes, scrRes, qrRes, notRes] = await Promise.all([
     sb.from('students').select('*').limit(1).maybeSingle(),
     sb.from('groups').select('*'),
-    sb.from('attendance').select('*').order('created_at', { ascending: false }).limit(50),
+    sb.from('attendance').select('*').limit(50),
     sb.from('student_charges').select('*').order('created_at', { ascending: false }),
-    sb.from('payments').select('*').order('created_at', { ascending: false }),
-    sb.from('exam_scores').select('*').order('created_at', { ascending: false }),
+    sb.from('payments').select('*').order('paid_at', { ascending: false }),
+    sb.from('exam_scores').select('*'),
     sb.from('student_qr_tokens').select('*').eq('is_active', true).limit(1),
     sb.from('notifications').select('*').order('created_at', { ascending: false }).limit(20),
   ]);
@@ -973,10 +1450,10 @@ export async function fetchGuardianPortalData(): Promise<{
   const [linksRes, studentsRes, attRes, chgRes, payRes, scrRes, notRes] = await Promise.all([
     sb.from('guardian_links').select('*'),
     sb.from('students').select('*'),
-    sb.from('attendance').select('*').order('created_at', { ascending: false }).limit(80),
+    sb.from('attendance').select('*').limit(80),
     sb.from('student_charges').select('*').order('created_at', { ascending: false }),
-    sb.from('payments').select('*').order('created_at', { ascending: false }),
-    sb.from('exam_scores').select('*').order('created_at', { ascending: false }),
+    sb.from('payments').select('*').order('paid_at', { ascending: false }),
+    sb.from('exam_scores').select('*'),
     sb.from('notifications').select('*').order('created_at', { ascending: false }).limit(20),
   ]);
 
@@ -1018,3 +1495,6 @@ export async function runLiveTableDiagnostics(): Promise<
   );
   return results;
 }
+
+export type { TeacherApprovalStatus };
+

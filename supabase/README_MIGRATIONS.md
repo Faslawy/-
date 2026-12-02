@@ -26,3 +26,11 @@
 - توحيد سياسات القراءة والكتابة وتحسين استدعاءات `(select auth.uid())`.
 - إضافة الفهارس الناقصة للمفاتيح الخارجية.
 - الإبقاء على القراءة العامة لجدول `plans` المنشورة فقط لـ `anon`.
+
+## الترحيل المضاف للترقية (`010_teacher_approval_and_admin_controls.sql`)
+
+- إضافة مسار اعتماد المدرسين (`pending` -> `approved` / `rejected` / `suspended` / `terminated`) مع حفظ البيانات الحالية وحساب المالك `super_admin` دون مساس.
+- منع تعديل `role` أو `status` أو `approval_status` أو الحدود من طرف المستخدم غير المالك عبر Triggers وسياسات RLS تقييدية (`RESTRICTIVE`).
+- إضافة صلاحيات الكتابة للمالك على جدول `plans` (`GRANT INSERT, UPDATE, DELETE TO authenticated` مع سياسات `super_admin` فقط).
+- إضافة دوال إدارة المالك الكاملة (`submit_teacher_registration`, `admin_list_teachers_overview`, `admin_review_teacher_application`, `admin_manage_teacher_subscription`) وتفعيل حد الامتحانات الشهرية وتسجيل كل قرار في `audit_logs`.
+

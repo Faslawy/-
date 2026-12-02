@@ -39,6 +39,7 @@ import {
   checkAssistantPermission,
   evaluateAttendanceEligibility,
   formatEgp,
+  resolveEffectiveTeacherQuotas,
   validateExamCreation,
   type ExamType,
   type PermissionKey,
@@ -185,8 +186,12 @@ export function CenterWorkspace({
   }, []);
 
   useEffect(() => {
+    if (!session.canAccessWorkspace) {
+      setLoading(false);
+      return;
+    }
     void loadData();
-  }, [loadData]);
+  }, [loadData, session.canAccessWorkspace]);
 
   const studentDebtMap = new Map<string, number>();
   for (const ch of charges) {
@@ -491,7 +496,17 @@ export function CenterWorkspace({
 
   const totalIncome = payments.reduce((s, p) => s + Number(p.amount_egp ?? p.amount ?? 0), 0);
   const totalExpenses = expenses.reduce((s, x) => s + Number(x.amount_egp ?? x.amount ?? 0), 0);
-  const activePlan = subscriptions[0]?.plans;
+  const activeSub = subscriptions[0] ?? null;
+  const activePlan = activeSub?.plans ?? null;
+  const effectiveQuotas = resolveEffectiveTeacherQuotas({
+    plan: activePlan,
+    subscription: activeSub,
+    teacher: session.teacher,
+  });
+
+  if (!session.canAccessWorkspace) {
+    return null;
+  }
 
   const filteredStudents = students.filter((st) => {
     if (!studentQuery.trim()) return true;
@@ -532,9 +547,9 @@ export function CenterWorkspace({
         {successMsg && (
           <div
             role="status"
-            className="p-4 rounded-2xl bg-emerald-50 border border-emerald-200 text-emerald-900 text-sm flex items-start gap-2.5"
+            className="p-4 rounded-2xl bg-sky-50 border border-sky-200 text-[#0240A8] text-sm flex items-start gap-2.5"
           >
-            <CheckCircle2 className="w-5 h-5 shrink-0 mt-0.5" />
+            <CheckCircle2 className="w-5 h-5 shrink-0 mt-0.5 text-[#0A66FF]" />
             <span>{successMsg}</span>
           </div>
         )}
@@ -545,21 +560,21 @@ export function CenterWorkspace({
             <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-4 gap-4">
               <div className="glass-panel rounded-2xl p-5">
                 <div className="text-xs text-slate-500">إجمالي الطلاب</div>
-                <div className="text-2xl font-extrabold text-[#042922] tabular-nums mt-1">
+                <div className="text-2xl font-extrabold text-[#041538] tabular-nums mt-1">
                   {students.length}
-                  {activePlan?.max_students ? ` / ${activePlan.max_students}` : ''}
+                  {effectiveQuotas.maxStudents ? ` / ${effectiveQuotas.maxStudents}` : ''}
                 </div>
               </div>
               <div className="glass-panel rounded-2xl p-5">
                 <div className="text-xs text-slate-500">المجموعات</div>
-                <div className="text-2xl font-extrabold text-[#042922] tabular-nums mt-1">
+                <div className="text-2xl font-extrabold text-[#041538] tabular-nums mt-1">
                   {groups.length}
-                  {activePlan?.max_groups ? ` / ${activePlan.max_groups}` : ''}
+                  {effectiveQuotas.maxGroups ? ` / ${effectiveQuotas.maxGroups}` : ''}
                 </div>
               </div>
               <div className="glass-panel rounded-2xl p-5">
                 <div className="text-xs text-slate-500">صافي المتحصلات</div>
-                <div className="text-2xl font-extrabold text-emerald-800 font-mono-num mt-1">
+                <div className="text-2xl font-extrabold text-[#0240A8] font-mono-num mt-1">
                   {formatEgp(totalIncome - totalExpenses)}
                 </div>
               </div>
@@ -567,6 +582,9 @@ export function CenterWorkspace({
                 <div className="text-xs text-slate-500">الامتحانات المسجلة</div>
                 <div className="text-2xl font-extrabold text-amber-700 tabular-nums mt-1">
                   {exams.length}
+                  {effectiveQuotas.maxExamsPerMonth
+                    ? ` / ${effectiveQuotas.maxExamsPerMonth} شهرياً`
+                    : ''}
                 </div>
               </div>
             </div>
@@ -594,7 +612,7 @@ export function CenterWorkspace({
               <button
                 type="button"
                 onClick={() => setShowStudentForm((v) => !v)}
-                className="min-h-[44px] px-4 rounded-xl bg-emerald-700 hover:bg-emerald-800 text-white text-sm font-bold inline-flex items-center gap-2"
+                className="min-h-[44px] px-4 rounded-xl bg-[#0240A8] hover:bg-[#0A66FF] text-white text-sm font-bold inline-flex items-center gap-2 transition-colors"
               >
                 <Plus className="w-4 h-4" />
                 <span>{showStudentForm ? 'إلغاء' : 'إضافة طالب'}</span>
@@ -675,7 +693,7 @@ export function CenterWorkspace({
                 <div className="flex items-end gap-2">
                   <button
                     type="submit"
-                    className="w-full min-h-[44px] px-5 rounded-xl bg-emerald-700 hover:bg-emerald-800 text-white text-sm font-bold"
+                    className="w-full min-h-[44px] px-5 rounded-xl bg-[#0240A8] hover:bg-[#0A66FF] text-white text-sm font-bold transition-colors"
                   >
                     حفظ الطالب
                   </button>
@@ -725,7 +743,7 @@ export function CenterWorkspace({
                               <button
                                 type="button"
                                 onClick={() => setQrStudent(st)}
-                                className="min-h-[38px] px-3 rounded-lg border border-emerald-300 hover:bg-emerald-50 text-xs font-bold text-emerald-800 inline-flex items-center gap-1.5"
+                                className="min-h-[38px] px-3 rounded-lg border border-sky-300 hover:bg-sky-50 text-xs font-bold text-[#0240A8] inline-flex items-center gap-1.5"
                               >
                                 <QrCode className="w-3.5 h-3.5" />
                                 <span>QR الحضور</span>
@@ -746,11 +764,11 @@ export function CenterWorkspace({
         {activeTab === 'groups' && can('can_manage_groups') && (
           <div className="space-y-5">
             <div className="flex flex-wrap items-center justify-between gap-3">
-              <h2 className="text-lg font-extrabold text-[#042922]">المجموعات والحصص</h2>
+              <h2 className="text-lg font-extrabold text-[#041538]">المجموعات والحصص</h2>
               <button
                 type="button"
                 onClick={() => setShowGroupForm((v) => !v)}
-                className="min-h-[44px] px-4 rounded-xl bg-emerald-700 hover:bg-emerald-800 text-white text-sm font-bold inline-flex items-center gap-2"
+                className="min-h-[44px] px-4 rounded-xl bg-[#0240A8] hover:bg-[#0A66FF] text-white text-sm font-bold inline-flex items-center gap-2 transition-colors"
               >
                 <Plus className="w-4 h-4" />
                 <span>{showGroupForm ? 'إلغاء' : 'إضافة مجموعة'}</span>
@@ -802,7 +820,7 @@ export function CenterWorkspace({
                 </div>
                 <button
                   type="submit"
-                  className="min-h-[44px] px-5 rounded-xl bg-emerald-700 hover:bg-emerald-800 text-white text-sm font-bold"
+                  className="min-h-[44px] px-5 rounded-xl bg-[#0240A8] hover:bg-[#0A66FF] text-white text-sm font-bold transition-colors"
                 >
                   حفظ المجموعة
                 </button>
@@ -865,7 +883,7 @@ export function CenterWorkspace({
 
             <div className="grid grid-cols-1 md:grid-cols-2 gap-4">
               <div className="glass-panel rounded-2xl p-5 space-y-3">
-                <h3 className="text-base font-bold text-[#042922]">قائمة المجموعات ({groups.length})</h3>
+                <h3 className="text-base font-bold text-[#041538]">قائمة المجموعات ({groups.length})</h3>
                 {groups.length === 0 ? (
                   <p className="text-xs text-slate-500">لا توجد مجموعات مضافة بعد.</p>
                 ) : (
@@ -873,7 +891,7 @@ export function CenterWorkspace({
                     {groups.map((g) => (
                       <li key={g.id} className="py-2.5 flex justify-between">
                         <span className="font-bold">{g.name}</span>
-                        <span className="font-mono-num text-emerald-800">
+                        <span className="font-mono-num text-[#0240A8]">
                           {formatEgp(g.monthly_fee_egp)}
                         </span>
                       </li>
@@ -883,7 +901,7 @@ export function CenterWorkspace({
               </div>
 
               <div className="glass-panel rounded-2xl p-5 space-y-3">
-                <h3 className="text-base font-bold text-[#042922]">أحدث الحصص ({sessions.length})</h3>
+                <h3 className="text-base font-bold text-[#041538]">أحدث الحصص ({sessions.length})</h3>
                 {sessions.length === 0 ? (
                   <p className="text-xs text-slate-500">لا توجد حصص مسجلة بعد.</p>
                 ) : (
@@ -906,7 +924,7 @@ export function CenterWorkspace({
         {/* ATTENDANCE */}
         {activeTab === 'attendance' && can('can_record_attendance') && (
           <div className="space-y-5">
-            <div className="glass-panel rounded-2xl p-4 text-xs sm:text-sm text-emerald-950 bg-emerald-50/70">
+            <div className="glass-panel rounded-2xl p-4 text-xs sm:text-sm text-[#041538] bg-sky-50/80 border border-sky-200">
               قاعدة الحضور المعتمدة: تسجيل حضور الطالب متاح دائماً ولا يُمنع بسبب أي مديونية مالية مستحقة.
             </div>
 
@@ -987,14 +1005,14 @@ export function CenterWorkspace({
               </div>
               <button
                 type="submit"
-                className="min-h-[44px] px-4 rounded-xl bg-emerald-700 hover:bg-emerald-800 text-white text-sm font-bold"
+                className="min-h-[44px] px-4 rounded-xl bg-[#0240A8] hover:bg-[#0A66FF] text-white text-sm font-bold transition-colors"
               >
                 تسجيل الحضور
               </button>
             </form>
 
             <div className="glass-panel rounded-2xl p-5 overflow-x-auto">
-              <h3 className="text-base font-bold text-[#042922] mb-3">
+              <h3 className="text-base font-bold text-[#041538] mb-3">
                 سجل الحضور الأخير ({attendance.length})
               </h3>
               {attendance.length === 0 ? (
@@ -1033,7 +1051,7 @@ export function CenterWorkspace({
             <div className="grid grid-cols-1 sm:grid-cols-3 gap-4">
               <div className="glass-panel rounded-2xl p-5">
                 <div className="text-xs text-slate-500">إجمالي المقبوضات</div>
-                <div className="text-xl font-extrabold text-emerald-800 font-mono-num mt-1">
+                <div className="text-xl font-extrabold text-[#0240A8] font-mono-num mt-1">
                   {formatEgp(totalIncome)}
                 </div>
               </div>
@@ -1046,7 +1064,7 @@ export function CenterWorkspace({
               <div className="glass-panel rounded-2xl p-5 flex items-center justify-between gap-2">
                 <div>
                   <div className="text-xs text-slate-500">صافي الخزينة</div>
-                  <div className="text-xl font-extrabold text-[#042922] font-mono-num mt-1">
+                  <div className="text-xl font-extrabold text-[#041538] font-mono-num mt-1">
                     {formatEgp(totalIncome - totalExpenses)}
                   </div>
                 </div>
@@ -1063,7 +1081,7 @@ export function CenterWorkspace({
             <div className="grid grid-cols-1 lg:grid-cols-2 gap-5">
               {/* Student Charge & Payment */}
               <div className="glass-panel rounded-2xl p-5 space-y-5">
-                <h3 className="text-base font-bold text-[#042922]">حسابات الطلاب</h3>
+                <h3 className="text-base font-bold text-[#041538]">حسابات الطلاب</h3>
                 <div className="space-y-1">
                   <label htmlFor="fin-stu" className="text-xs font-bold text-slate-700">
                     اختر الطالب
@@ -1103,7 +1121,7 @@ export function CenterWorkspace({
                   />
                   <button
                     type="submit"
-                    className="min-h-[44px] px-4 rounded-xl border border-emerald-700 text-emerald-800 hover:bg-emerald-50 text-xs font-bold"
+                    className="min-h-[44px] px-4 rounded-xl border border-[#0240A8] text-[#0240A8] hover:bg-sky-50 text-xs font-bold transition-colors"
                   >
                     إضافة رسوم مستحقة
                   </button>
@@ -1130,7 +1148,7 @@ export function CenterWorkspace({
                   </select>
                   <button
                     type="submit"
-                    className="min-h-[44px] px-4 rounded-xl bg-emerald-700 hover:bg-emerald-800 text-white text-xs font-bold"
+                    className="min-h-[44px] px-4 rounded-xl bg-[#0240A8] hover:bg-[#0A66FF] text-white text-xs font-bold transition-colors"
                   >
                     تحصيل دفعة
                   </button>
@@ -1139,7 +1157,7 @@ export function CenterWorkspace({
 
               {/* Expenses */}
               <div className="glass-panel rounded-2xl p-5 space-y-4">
-                <h3 className="text-base font-bold text-[#042922]">مصروفات السنتر</h3>
+                <h3 className="text-base font-bold text-[#041538]">مصروفات السنتر</h3>
                 <form onSubmit={handleAddExpense} className="space-y-3">
                   <input
                     type="text"
@@ -1184,7 +1202,7 @@ export function CenterWorkspace({
 
             {/* Payments Ledger with Atomic Reversal ONLY (no delete) */}
             <div className="glass-panel rounded-2xl p-5 space-y-3 overflow-x-auto">
-              <h3 className="text-base font-bold text-[#042922]">
+              <h3 className="text-base font-bold text-[#041538]">
                 سجل المدفوعات التاريخي (التصحيح بالحركة العكسية فقط)
               </h3>
               {payments.length === 0 ? (
@@ -1301,7 +1319,7 @@ export function CenterWorkspace({
               </div>
               <button
                 type="submit"
-                className="min-h-[44px] px-4 rounded-xl bg-emerald-700 hover:bg-emerald-800 text-white text-sm font-bold"
+                className="min-h-[44px] px-4 rounded-xl bg-[#0240A8] hover:bg-[#0A66FF] text-white text-sm font-bold transition-colors"
               >
                 إنشاء امتحان
               </button>
@@ -1356,7 +1374,7 @@ export function CenterWorkspace({
             </form>
 
             <div className="glass-panel rounded-2xl p-5 space-y-3">
-              <h3 className="text-base font-bold text-[#042922]">
+              <h3 className="text-base font-bold text-[#041538]">
                 الامتحانات ({exams.length}) · الدرجات المرصودة ({examScores.length})
               </h3>
               {exams.length === 0 ? (
@@ -1419,7 +1437,7 @@ export function CenterWorkspace({
               </div>
               <button
                 type="submit"
-                className="min-h-[44px] px-4 rounded-xl bg-emerald-700 hover:bg-emerald-800 text-white text-sm font-bold"
+                className="min-h-[44px] px-4 rounded-xl bg-[#0240A8] hover:bg-[#0A66FF] text-white text-sm font-bold transition-colors"
               >
                 إصدار كود دعوة
               </button>
@@ -1427,7 +1445,7 @@ export function CenterWorkspace({
 
             <div className="grid grid-cols-1 md:grid-cols-2 gap-4">
               <div className="glass-panel rounded-2xl p-5 space-y-2">
-                <h3 className="text-base font-bold text-[#042922]">الدعوات ({invites.length})</h3>
+                <h3 className="text-base font-bold text-[#041538]">الدعوات ({invites.length})</h3>
                 {invites.length === 0 ? (
                   <p className="text-xs text-slate-500">لا توجد دعوات صادرة.</p>
                 ) : (
@@ -1445,7 +1463,7 @@ export function CenterWorkspace({
               </div>
 
               <div className="glass-panel rounded-2xl p-5 space-y-2">
-                <h3 className="text-base font-bold text-[#042922]">
+                <h3 className="text-base font-bold text-[#041538]">
                   روابط أولياء الأمور ({guardianLinks.length}) · قوالب الرسائل ({messageTemplates.length})
                 </h3>
                 <p className="text-xs text-slate-600">
@@ -1492,7 +1510,7 @@ export function CenterWorkspace({
             onSubmit={handleReversePayment}
             className="glass-panel rounded-3xl max-w-md w-full p-6 space-y-4 bg-white"
           >
-            <h2 id="rev-title" className="text-base font-extrabold text-[#042922]">
+            <h2 id="rev-title" className="text-base font-extrabold text-[#041538]">
               تنفيذ حركة عكسية موثقة
             </h2>
             <p className="text-xs text-slate-600 leading-relaxed">

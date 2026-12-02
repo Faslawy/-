@@ -108,7 +108,7 @@ export function StudentPortalView({
           <div className="space-y-5">
             <div className="glass-dark rounded-3xl p-6 text-white flex flex-wrap items-center justify-between gap-4">
               <div>
-                <div className="text-xs text-emerald-200/80">ملف الطالب</div>
+                <div className="text-xs text-sky-200/85">ملف الطالب</div>
                 <h2 className="text-xl font-extrabold mt-1">{studentName}</h2>
                 <div className="text-xs text-amber-300 font-mono-num mt-1">
                   الكود: {studentCode}
@@ -127,13 +127,13 @@ export function StudentPortalView({
             <div className="grid grid-cols-1 sm:grid-cols-3 gap-4">
               <div className="glass-panel rounded-2xl p-5">
                 <div className="text-xs text-slate-500">المجموعات المسجل بها</div>
-                <div className="text-2xl font-extrabold text-[#042922] tabular-nums mt-1">
+                <div className="text-2xl font-extrabold text-[#041538] tabular-nums mt-1">
                   {groups.length}
                 </div>
               </div>
               <div className="glass-panel rounded-2xl p-5">
                 <div className="text-xs text-slate-500">مرات الحضور المسجلة</div>
-                <div className="text-2xl font-extrabold text-emerald-800 tabular-nums mt-1">
+                <div className="text-2xl font-extrabold text-[#0240A8] tabular-nums mt-1">
                   {attendance.length}
                 </div>
               </div>
@@ -146,7 +146,7 @@ export function StudentPortalView({
             </div>
 
             <div className="glass-panel rounded-2xl p-5 space-y-2">
-              <h3 className="text-base font-bold text-[#042922]">الإشعارات</h3>
+              <h3 className="text-base font-bold text-[#041538]">الإشعارات</h3>
               {notifications.length === 0 ? (
                 <p className="text-xs text-slate-500">لا توجد إشعارات حالياً.</p>
               ) : (
@@ -162,7 +162,7 @@ export function StudentPortalView({
 
         {activeTab === 'attendance' && (
           <div className="glass-panel rounded-2xl p-5 space-y-3">
-            <h2 className="text-base font-extrabold text-[#042922]">سجل الحضور الخاص بي</h2>
+            <h2 className="text-base font-extrabold text-[#041538]">سجل الحضور الخاص بي</h2>
             {attendance.length === 0 ? (
               <p className="text-sm text-slate-600">لا توجد سجلات حضور مسجلة حتى الآن.</p>
             ) : (
@@ -184,15 +184,15 @@ export function StudentPortalView({
 
         {activeTab === 'finance' && (
           <div className="glass-panel rounded-2xl p-5 space-y-4">
-            <h2 className="text-base font-extrabold text-[#042922]">المستحقات والمدفوعات</h2>
+            <h2 className="text-base font-extrabold text-[#041538]">المستحقات والمدفوعات</h2>
             <div className="grid grid-cols-1 sm:grid-cols-2 gap-4 text-sm">
               <div className="p-4 rounded-xl bg-slate-50 border border-slate-200">
                 <div className="text-xs text-slate-500">إجمالي الرسوم</div>
                 <div className="text-lg font-extrabold font-mono-num mt-1">{formatEgp(totalCharges)}</div>
               </div>
-              <div className="p-4 rounded-xl bg-emerald-50 border border-emerald-200">
-                <div className="text-xs text-emerald-800">إجمالي المدفوع</div>
-                <div className="text-lg font-extrabold font-mono-num text-emerald-900 mt-1">
+              <div className="p-4 rounded-xl bg-sky-50 border border-sky-200">
+                <div className="text-xs text-[#0240A8]">إجمالي المدفوع</div>
+                <div className="text-lg font-extrabold font-mono-num text-[#041538] mt-1">
                   {formatEgp(totalPaid)}
                 </div>
               </div>
@@ -216,7 +216,7 @@ export function StudentPortalView({
 
         {activeTab === 'exams' && (
           <div className="glass-panel rounded-2xl p-5 space-y-3">
-            <h2 className="text-base font-extrabold text-[#042922]">
+            <h2 className="text-base font-extrabold text-[#041538]">
               نتائج الامتحانات ({EXAM_TYPE_LABELS_AR.mcq} / {EXAM_TYPE_LABELS_AR.essay})
             </h2>
             {scores.length === 0 ? (
@@ -226,7 +226,7 @@ export function StudentPortalView({
                 {scores.map((s) => (
                   <li key={s.id} className="py-2.5 flex justify-between">
                     <span>{s.notes || 'امتحان'}</span>
-                    <span className="font-mono-num font-bold text-emerald-800">{s.score}</span>
+                    <span className="font-mono-num font-bold text-[#0240A8]">{s.score}</span>
                   </li>
                 ))}
               </ul>

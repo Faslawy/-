@@ -89,7 +89,7 @@ export function GuardianPortalView({
 
         {activeTab === 'students' && (
           <div className="space-y-5">
-            <h2 className="text-lg font-extrabold text-[#042922]">
+            <h2 className="text-lg font-extrabold text-[#041538]">
               الطلاب المرتبطون بحساب ولي الأمر ({students.length})
             </h2>
             {students.length === 0 ? (
@@ -100,7 +100,7 @@ export function GuardianPortalView({
               <div className="grid grid-cols-1 md:grid-cols-2 gap-4">
                 {students.map((st) => (
                   <div key={st.id} className="glass-panel rounded-2xl p-5 space-y-2">
-                    <div className="text-base font-extrabold text-[#042922]">
+                    <div className="text-base font-extrabold text-[#041538]">
                       {st.full_name || st.name}
                     </div>
                     <div className="text-xs text-slate-600 font-mono-num">
@@ -112,7 +112,7 @@ export function GuardianPortalView({
             )}
 
             <div className="glass-panel rounded-2xl p-5 space-y-2">
-              <h3 className="text-base font-bold text-[#042922]">الإشعارات</h3>
+              <h3 className="text-base font-bold text-[#041538]">الإشعارات</h3>
               {notifications.length === 0 ? (
                 <p className="text-xs text-slate-500">لا توجد إشعارات جديدة.</p>
               ) : (
@@ -128,7 +128,7 @@ export function GuardianPortalView({
 
         {activeTab === 'attendance' && (
           <div className="glass-panel rounded-2xl p-5 space-y-3">
-            <h2 className="text-base font-extrabold text-[#042922]">متابعة الحضور</h2>
+            <h2 className="text-base font-extrabold text-[#041538]">متابعة الحضور</h2>
             {attendance.length === 0 ? (
               <p className="text-sm text-slate-600">لا توجد سجلات حضور مسجلة بعد.</p>
             ) : (
@@ -150,15 +150,15 @@ export function GuardianPortalView({
 
         {activeTab === 'finance' && (
           <div className="glass-panel rounded-2xl p-5 space-y-4">
-            <h2 className="text-base font-extrabold text-[#042922]">الملخص المالي للأبناء</h2>
+            <h2 className="text-base font-extrabold text-[#041538]">الملخص المالي للأبناء</h2>
             <div className="grid grid-cols-1 sm:grid-cols-3 gap-4">
               <div className="p-4 rounded-xl bg-slate-50 border border-slate-200">
                 <div className="text-xs text-slate-500">المستحقات</div>
                 <div className="text-lg font-extrabold font-mono-num">{formatEgp(totalCharges)}</div>
               </div>
-              <div className="p-4 rounded-xl bg-emerald-50 border border-emerald-200">
-                <div className="text-xs text-emerald-800">المدفوع</div>
-                <div className="text-lg font-extrabold font-mono-num text-emerald-900">
+              <div className="p-4 rounded-xl bg-sky-50 border border-sky-200">
+                <div className="text-xs text-[#0240A8]">المدفوع</div>
+                <div className="text-lg font-extrabold font-mono-num text-[#041538]">
                   {formatEgp(totalPaid)}
                 </div>
               </div>
@@ -174,7 +174,7 @@ export function GuardianPortalView({
 
         {activeTab === 'exams' && (
           <div className="glass-panel rounded-2xl p-5 space-y-3">
-            <h2 className="text-base font-extrabold text-[#042922]">درجات الامتحانات</h2>
+            <h2 className="text-base font-extrabold text-[#041538]">درجات الامتحانات</h2>
             {scores.length === 0 ? (
               <p className="text-sm text-slate-600">لا توجد درجات مرصودة حتى الآن.</p>
             ) : (
@@ -182,7 +182,7 @@ export function GuardianPortalView({
                 {scores.map((s) => (
                   <li key={s.id} className="py-2.5 flex justify-between">
                     <span>{s.notes || 'امتحان'}</span>
-                    <span className="font-mono-num font-bold text-emerald-800">{s.score}</span>
+                    <span className="font-mono-num font-bold text-[#0240A8]">{s.score}</span>
                   </li>
                 ))}
               </ul>

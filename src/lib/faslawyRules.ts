@@ -364,3 +364,169 @@ export function parsePlanPresentation(plan: {
   };
 }
 
+export type TeacherApprovalStatus =
+  | 'pending'
+  | 'approved'
+  | 'rejected'
+  | 'suspended'
+  | 'terminated';
+
+export const TEACHER_STATUS_LABELS_AR: Record<TeacherApprovalStatus, string> = {
+  pending: 'قيد مراجعة المالك',
+  approved: 'مفعّل ونشط',
+  rejected: 'مرفوض',
+  suspended: 'موقوف مؤقتاً',
+  terminated: 'منتهي الوصول',
+};
+
+export const SUBSCRIPTION_STATUS_LABELS_AR: Record<string, string> = {
+  active: 'نشط',
+  trialing: 'تجريبي',
+  past_due: 'متأخر السداد',
+  expired: 'منتهي',
+  canceled: 'ملغي',
+};
+
+function normalizeStatusToken(raw: string | null | undefined): TeacherApprovalStatus | null {
+  if (!raw) return null;
+  const token = raw.trim().toLowerCase();
+  if (token === 'terminated') return 'terminated';
+  if (token === 'suspended' || token === 'inactive') return 'suspended';
+  if (token === 'rejected') return 'rejected';
+  if (token === 'pending') return 'pending';
+  if (token === 'approved' || token === 'active') return 'approved';
+  return null;
+}
+
+export function resolveTeacherAccessState(input: {
+  role: UserRole | null | undefined;
+  profileStatus?: string | null;
+  profileApprovalStatus?: string | null;
+  teacherStatus?: string | null;
+  teacherApprovalStatus?: string | null;
+}): {
+  effectiveStatus: TeacherApprovalStatus;
+  canAccessWorkspace: boolean;
+} {
+  const tokens = [
+    normalizeStatusToken(input.teacherApprovalStatus),
+    normalizeStatusToken(input.teacherStatus),
+    normalizeStatusToken(input.profileApprovalStatus),
+    normalizeStatusToken(input.profileStatus),
+  ].filter((t): t is TeacherApprovalStatus => t !== null);
+
+  if (tokens.includes('terminated')) {
+    return { effectiveStatus: 'terminated', canAccessWorkspace: false };
+  }
+  if (tokens.includes('suspended')) {
+    return { effectiveStatus: 'suspended', canAccessWorkspace: false };
+  }
+  if (tokens.includes('rejected')) {
+    return { effectiveStatus: 'rejected', canAccessWorkspace: false };
+  }
+  if (tokens.includes('pending')) {
+    return { effectiveStatus: 'pending', canAccessWorkspace: false };
+  }
+
+  if (input.role === 'super_admin') {
+    return { effectiveStatus: 'approved', canAccessWorkspace: true };
+  }
+
+  if (input.role === 'teacher_admin') {
+    const profileOk =
+      normalizeStatusToken(input.profileApprovalStatus) === 'approved' ||
+      normalizeStatusToken(input.profileStatus) === 'approved';
+    const teacherOk =
+      (input.teacherStatus === undefined && input.teacherApprovalStatus === undefined) ||
+      normalizeStatusToken(input.teacherApprovalStatus) === 'approved' ||
+      normalizeStatusToken(input.teacherStatus) === 'approved';
+
+    if (profileOk && teacherOk) {
+      return { effectiveStatus: 'approved', canAccessWorkspace: true };
+    }
+    return { effectiveStatus: 'pending', canAccessWorkspace: false };
+  }
+
+  if (input.role === 'assistant' || input.role === 'student' || input.role === 'guardian') {
+    const profileBlocked = tokens.some((t) => t !== 'approved');
+    return {
+      effectiveStatus: profileBlocked ? 'suspended' : 'approved',
+      canAccessWorkspace: !profileBlocked,
+    };
+  }
+
+  return { effectiveStatus: 'pending', canAccessWorkspace: false };
+}
+
+export interface TeacherSearchableRecord {
+  center_name?: string | null;
+  display_name?: string | null;
+  email?: string | null;
+  teacher_phone?: string | null;
+  subject?: string | null;
+  approval_status?: TeacherApprovalStatus | string | null;
+}
+
+export function filterTeachersBySearchAndStatus<T extends TeacherSearchableRecord>(
+  items: readonly T[],
+  query: string,
+  statusFilter: 'all' | TeacherApprovalStatus
+): T[] {
+  const q = query.trim().toLowerCase();
+  return items.filter((item) => {
+    const status = (item.approval_status || 'pending') as TeacherApprovalStatus;
+    if (statusFilter !== 'all' && status !== statusFilter) {
+      return false;
+    }
+    if (!q) return true;
+    return [
+      item.center_name,
+      item.display_name,
+      item.email,
+      item.teacher_phone,
+      item.subject,
+    ].some((field) => (field || '').toLowerCase().includes(q));
+  });
+}
+
+export function resolveEffectiveTeacherQuotas(input: {
+  plan?: {
+    max_students?: number | null;
+    max_groups?: number | null;
+    max_assistants?: number | null;
+    max_exams_per_month?: number | null;
+  } | null;
+  subscription?: {
+    max_students?: number | null;
+    custom_max_students?: number | null;
+    custom_max_groups?: number | null;
+    custom_max_assistants?: number | null;
+    custom_max_exams?: number | null;
+  } | null;
+  teacher?: {
+    max_exams_per_month?: number | null;
+  } | null;
+}): {
+  maxStudents: number | null;
+  maxGroups: number | null;
+  maxAssistants: number | null;
+  maxExamsPerMonth: number | null;
+} {
+  return {
+    maxStudents:
+      input.subscription?.custom_max_students ??
+      input.subscription?.max_students ??
+      input.plan?.max_students ??
+      null,
+    maxGroups: input.subscription?.custom_max_groups ?? input.plan?.max_groups ?? null,
+    maxAssistants:
+      input.subscription?.custom_max_assistants ?? input.plan?.max_assistants ?? null,
+    maxExamsPerMonth:
+      input.subscription?.custom_max_exams ??
+      input.teacher?.max_exams_per_month ??
+      input.plan?.max_exams_per_month ??
+      null,
+  };
+}
+
+

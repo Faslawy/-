@@ -489,15 +489,24 @@ export function SuperAdminView({ session, isOnline, onSignOut }: SuperAdminViewP
     e.preventDefault();
     setErrorMsg(null);
     setSuccessMsg(null);
+    if (!inviteTeacherId) {
+      setErrorMsg('اختر المركز أولاً.');
+      return;
+    }
+    // portal_invites rows must point at one specific student, so guardian invites are issued from the teacher panel.
+    setErrorMsg('دعوات أولياء الأمور ترتبط بطالب محدد، لذلك تُصدر من لوحة المدرس (تبويب الدعوات والتواصل).');
+    return;
+    // eslint-disable-next-line no-unreachable
     try {
       const { inviteCode } = await createPortalInvite({
         role: inviteRole,
-        teacherId: inviteTeacherId || null,
+        teacherId: inviteTeacherId,
       });
       setSuccessMsg(`تم إنشاء كود الدعوة بنجاح: ${inviteCode}`);
       await loadData();
     } catch (err) {
-      setErrorMsg(err instanceof Error ? err.message : 'تعذر إنشاء الدعوة.');
+      const message = String(err);
+      setErrorMsg(message || 'تعذر إنشاء الدعوة.');
     }
   };
 
@@ -1652,10 +1661,9 @@ export function SuperAdminView({ session, isOnline, onSignOut }: SuperAdminViewP
                   className="w-full min-h-[44px] px-3 rounded-xl border border-slate-300 bg-white text-sm"
                 >
                   <option value="active">نشط (active)</option>
-                  <option value="trialing">تجريبي (trialing)</option>
-                  <option value="past_due">متأخر السداد (past_due)</option>
+                  <option value="expiring_soon">قارب على الانتهاء (expiring_soon)</option>
                   <option value="expired">منتهي (expired)</option>
-                  <option value="canceled">ملغي (canceled)</option>
+                  <option value="suspended">موقوف (suspended)</option>
                 </select>
               </div>
 
@@ -1742,4 +1750,3 @@ export function SuperAdminView({ session, isOnline, onSignOut }: SuperAdminViewP
     </AppShell>
   );
 }
-

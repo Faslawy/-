@@ -10,6 +10,7 @@ import {
   evaluateAttendanceEligibility,
   filterTeachersBySearchAndStatus,
   isAllowedExamType,
+  mapDbPermissionsToSet,
   parsePlanPresentation,
   resolveEffectiveTeacherQuotas,
   resolveTeacherAccessState,
@@ -328,3 +329,48 @@ test('effective teacher quota resolver prioritizes subscription overrides over p
 });
 
 
+
+test('rate-limit errors are not mislabeled as plan quota errors', () => {
+  const msg = translateSupabaseError({ message: 'email rate limit exceeded' });
+  assert.ok(msg.includes('الانتظار'));
+  assert.ok(!msg.includes('الباقة'));
+  const quota = translateSupabaseError({ message: 'LIMIT: Monthly exam quota reached (10)' });
+  assert.ok(quota.includes('الباقة'));
+});
+
+test('plan quota: null means unlimited, zero means none allowed', () => {
+  assert.deepEqual(checkPlanQuota({ currentCount: 5, limit: null }), { allowed: true, remaining: null });
+  assert.deepEqual(checkPlanQuota({ currentCount: 0, limit: 0 }), { allowed: false, remaining: 0 });
+});
+
+test('attendance eligibility rejects an empty student id with a proper notice', () => {
+  const res = evaluateAttendanceEligibility({ studentId: ' ', outstandingDebtEgp: 0 });
+  assert.equal(res.allowed, false);
+  assert.ok(res.debtNotice);
+});
+
+test('assistant permission rows from the DB map to the UI flags', () => {
+  const set = mapDbPermissionsToSet([
+    { permission_key: 'attendance_scan', enabled: true },
+    { permission_key: 'finance_collect', enabled: true },
+    { permission_key: 'students_manage', enabled: false },
+    { permission_key: 'exams_manage', enabled: false },
+  ]);
+  assert.equal(set.can_record_attendance, true);
+  assert.equal(set.can_manage_finance, true);
+  assert.equal(set.can_manage_students, false);
+  assert.equal(set.can_manage_exams, false);
+  assert.equal(checkAssistantPermission('assistant', set, 'can_manage_finance'), true);
+  assert.equal(checkAssistantPermission('assistant', set, 'can_manage_groups'), false);
+});
+
+test('quota resolver reads the live DB columns (max_monthly_exams, subscription overrides)', () => {
+  const q = resolveEffectiveTeacherQuotas({
+    plan: { max_students: 100, max_groups: 5, max_assistants: 2, max_monthly_exams: 8 },
+    subscription: { max_students: 150, max_groups: null, max_assistants: 0, max_monthly_exams: null },
+  });
+  assert.equal(q.maxStudents, 150);
+  assert.equal(q.maxGroups, 5);
+  assert.equal(q.maxAssistants, 0);
+  assert.equal(q.maxExamsPerMonth, 8);
+});

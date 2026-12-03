@@ -4,6 +4,7 @@ import {
   encodePlanDescriptionWithDiscount,
   isAllowedExamType,
   isValidRole,
+  mapDbPermissionsToSet,
   parsePlanPresentation,
   resolveEffectiveTeacherQuotas,
   resolveTeacherAccessState,
@@ -89,6 +90,118 @@ async function client() {
   return sb;
 }
 
+async function currentUserId(): Promise<string> {
+  const sb = await client();
+  const { data } = await sb.auth.getSession();
+  const uid = data.session?.user?.id;
+  if (!uid) throw new Error('انتهت جلسة الدخول، يرجى تسجيل الخروج والدخول مجدداً.');
+  return uid;
+}
+
+function requireTeacherId(teacherId?: string | null): string {
+  if (!teacherId) {
+    throw new Error('تعذر تحديد المركز التعليمي لهذا الحساب. أعد تحميل الصفحة أو تواصل مع مالك المنصة.');
+  }
+  return teacherId;
+}
+
+function todayIso(): string {
+  return new Date().toISOString().slice(0, 10);
+}
+
+function randomToken(bytes = 16): string {
+  const arr = new Uint8Array(bytes);
+  crypto.getRandomValues(arr);
+  return Array.from(arr, (b) => b.toString(16).padStart(2, '0')).join('').toUpperCase();
+}
+
+// The live DB uses different column names than the UI types; these adapters add the aliases the UI reads.
+type Raw = Record<string, unknown>;
+
+function adaptStudent(r: Raw): StudentRow {
+  return {
+    ...(r as unknown as StudentRow),
+    full_name: (r.full_name as string) ?? (r.name as string) ?? null,
+    student_code: (r.student_code as string) ?? (r.numeric_code as string) ?? null,
+    is_active: r.status ? r.status === 'active' : undefined,
+  };
+}
+
+function adaptAttendance(r: Raw): AttendanceRow {
+  return {
+    ...(r as unknown as AttendanceRow),
+    recorded_at: (r.recorded_at as string) ?? (r.server_recorded_at as string) ?? null,
+  };
+}
+
+function adaptQrToken(r: Raw): StudentQrTokenRow {
+  return {
+    ...(r as unknown as StudentQrTokenRow),
+    token: (r.token as string) ?? (r.token_value as string) ?? undefined,
+    created_at: (r.created_at as string) ?? (r.issued_at as string) ?? undefined,
+  };
+}
+
+function adaptScore(r: Raw): ExamScoreRow {
+  return {
+    ...(r as unknown as ExamScoreRow),
+    notes: (r.notes as string) ?? (r.note as string) ?? null,
+  };
+}
+
+function adaptClosure(r: Raw): DailyClosureRow {
+  const counted = r.counted_cash == null ? null : Number(r.counted_cash);
+  return {
+    ...(r as unknown as DailyClosureRow),
+    net_cash_egp: (r.net_cash_egp as number) ?? counted,
+    total_income_egp: (r.total_income_egp as number) ?? (r.expected_cash == null ? null : Number(r.expected_cash)),
+    created_at: (r.created_at as string) ?? (r.closed_at as string) ?? undefined,
+  };
+}
+
+function adaptTemplate(r: Raw): MessageTemplateRow {
+  return {
+    ...(r as unknown as MessageTemplateRow),
+    name: (r.name as string) ?? (r.category as string) ?? null,
+    body: (r.body as string) ?? (r.template_body as string) ?? null,
+  };
+}
+
+function adaptCardTemplate(r: Raw): CardTemplateRow {
+  return {
+    ...(r as unknown as CardTemplateRow),
+    name: (r.name as string) ?? (r.template_name as string) ?? null,
+    storage_path: (r.storage_path as string) ?? (r.asset_path as string) ?? null,
+  };
+}
+
+function adaptGuardianLink(r: Raw): GuardianLinkRow {
+  return {
+    ...(r as unknown as GuardianLinkRow),
+    guardian_profile_id: (r.guardian_profile_id as string) ?? (r.guardian_user_id as string),
+  };
+}
+
+function adaptPlan(r: Raw): PlanRow {
+  return {
+    ...(r as unknown as PlanRow),
+    max_exams_per_month:
+      (r.max_exams_per_month as number | null | undefined) ?? (r.max_monthly_exams as number | null | undefined) ?? null,
+  };
+}
+
+function adaptSubscription(r: Raw): SubscriptionRow {
+  const plan = r.plans && typeof r.plans === 'object' ? adaptPlan(r.plans as Raw) : null;
+  return { ...(r as unknown as SubscriptionRow), plans: plan };
+}
+
+function adaptTeacher(r: Raw): TeacherRow {
+  return {
+    ...(r as unknown as TeacherRow),
+    phone: (r.phone as string) ?? (r.contact_phone as string) ?? null,
+  };
+}
+
 export async function fetchPublicPlans(): Promise<{
   plans: PlanRow[];
   error: string | null;
@@ -104,7 +217,7 @@ export async function fetchPublicPlans(): Promise<{
     if (error) {
       return { plans: [], error: translateSupabaseError(error) };
     }
-    const rows = ((data || []) as PlanRow[]).slice().sort((a, b) => {
+    const rows = ((data || []) as Raw[]).map(adaptPlan).slice().sort((a, b) => {
       return parsePlanPresentation(a).finalPrice - parsePlanPresentation(b).finalPrice;
     });
     return { plans: rows, error: null };
@@ -432,9 +545,9 @@ export async function loadAuthSessionContext(
         .select('*')
         .eq('user_id', user.id)
         .maybeSingle();
-      teacher = (fallbackTeacher as TeacherRow | null) ?? null;
+      teacher = fallbackTeacher ? adaptTeacher(fallbackTeacher as Raw) : null;
     } else {
-      teacher = (tData as TeacherRow | null) ?? null;
+      teacher = tData ? adaptTeacher(tData as Raw) : null;
     }
     teacherId = teacher?.id ?? null;
 
@@ -453,6 +566,9 @@ export async function loadAuthSessionContext(
       .from('tenant_members')
       .select('*')
       .eq('user_id', user.id)
+      .eq('status', 'active')
+      .order('created_at', { ascending: true })
+      .limit(1)
       .maybeSingle();
 
     const memberRow = memberData as { id?: string; teacher_id?: string; status?: string } | null;
@@ -464,17 +580,10 @@ export async function loadAuthSessionContext(
         .select('*')
         .eq('member_id', memberRow.id);
 
-      if (Array.isArray(permRows) && permRows.length > 0) {
-        const mapped: Record<string, boolean> = {};
-        for (const row of permRows as Array<Record<string, unknown>>) {
-          if (typeof row.permission_key === 'string') {
-            mapped[row.permission_key] = Boolean(row.enabled ?? true);
-          } else {
-            Object.assign(mapped, row);
-          }
-        }
-        assistantPermissions = mapped as AssistantPermissionSet;
-      }
+      // Live DB stores one row per permission (permission_key, enabled); translate to the UI's can_* flags.
+      assistantPermissions = mapDbPermissionsToSet(
+        (Array.isArray(permRows) ? permRows : []) as Array<{ permission_key?: unknown; enabled?: unknown }>
+      );
     }
 
     if (teacherId) {
@@ -483,7 +592,7 @@ export async function loadAuthSessionContext(
         .select('*')
         .eq('id', teacherId)
         .maybeSingle();
-      teacher = (tData as TeacherRow | null) ?? null;
+      teacher = tData ? adaptTeacher(tData as Raw) : null;
     }
   }
 
@@ -539,26 +648,26 @@ export async function rpcRedeemPortalInvite(inviteCode: string): Promise<unknown
   const code = inviteCode.trim();
   if (!code) throw new Error('يرجى إدخال كود الدعوة.');
 
-  const attempts: Record<string, unknown>[] = [
-    { p_invite_code: code },
-    { p_code: code },
-    { p_token: code },
-    { p_invite_token: code },
-    { invite_code: code },
-    { code },
-    { token: code },
-  ];
+  const { data: sessionRes } = await sb.auth.getSession();
+  const user = sessionRes.session?.user;
+  if (!user) throw new Error('انتهت جلسة الدخول، يرجى تسجيل الخروج والدخول مجدداً.');
 
-  let lastError: unknown = null;
-  for (const params of attempts) {
-    const { data, error } = await sb.rpc('redeem_portal_invite_atomic', params);
-    if (!error) return data;
-    lastError = error;
-    if (error.code !== 'PGRST202') {
-      throw new Error(translateSupabaseError(error));
-    }
-  }
-  throw new Error(translateSupabaseError(lastError));
+  const meta = (user.user_metadata || {}) as Record<string, unknown>;
+  const displayName =
+    (typeof meta.display_name === 'string' && meta.display_name.trim()) ||
+    (user.email ? user.email.split('@')[0] : '') ||
+    'ولي أمر';
+  const phone = typeof meta.phone === 'string' && meta.phone.trim() ? meta.phone.trim() : null;
+
+  // The DB stores only the SHA-256 hash of the invite code (see createPortalInvite).
+  const { data, error } = await sb.rpc('redeem_portal_invite_atomic', {
+    p_invite_code_hash: await sha256Hex(code),
+    p_guardian_user_id: user.id,
+    p_display_name: displayName.length >= 2 ? displayName : 'ولي أمر',
+    p_phone: phone,
+  });
+  if (error) throw new Error(translateSupabaseError(error));
+  return data;
 }
 
 export async function rpcCreateStudentWithLimit(input: {
@@ -570,43 +679,29 @@ export async function rpcCreateStudentWithLimit(input: {
   grade?: string;
 }): Promise<unknown> {
   const sb = await client();
+  const teacherId = requireTeacherId(input.teacherId);
   const fullName = input.fullName.trim();
   const studentCode = input.studentCode.trim();
-  if (!fullName || !studentCode) {
-    throw new Error('اسم الطالب وكود الطالب حقول إلزامية.');
+  if (fullName.length < 2 || !studentCode) {
+    throw new Error('اسم الطالب (حرفان على الأقل) وكود الطالب حقول إلزامية.');
+  }
+  if (!/^[0-9]+$/.test(studentCode)) {
+    throw new Error('كود الطالب يجب أن يتكون من أرقام فقط.');
   }
 
-  const attempts: Record<string, unknown>[] = [
-    {
-      p_teacher_id: input.teacherId,
-      p_full_name: fullName,
-      p_student_code: studentCode,
-      p_phone: input.phone || null,
-      p_guardian_phone: input.guardianPhone || null,
-      p_grade: input.grade || null,
-    },
-    {
-      p_full_name: fullName,
-      p_student_code: studentCode,
-      p_phone: input.phone || null,
-    },
-    {
-      p_name: fullName,
-      p_code: studentCode,
-      p_phone: input.phone || null,
-    },
-  ];
+  // students has no personal-phone column; keep it in notes so it is not silently lost.
+  const notes = input.phone?.trim() ? `هاتف الطالب: ${input.phone.trim()}` : null;
 
-  let lastError: unknown = null;
-  for (const params of attempts) {
-    const { data, error } = await sb.rpc('create_student_with_limit', params);
-    if (!error) return data;
-    lastError = error;
-    if (error.code !== 'PGRST202') {
-      throw new Error(translateSupabaseError(error));
-    }
-  }
-  throw new Error(translateSupabaseError(lastError));
+  const { data, error } = await sb.rpc('create_student_with_limit', {
+    p_teacher_id: teacherId,
+    p_numeric_code: studentCode,
+    p_name: fullName,
+    p_grade: input.grade?.trim() || 'غير محدد',
+    p_guardian_phone: input.guardianPhone?.trim() || null,
+    p_notes: notes,
+  });
+  if (error) throw new Error(translateSupabaseError(error));
+  return data;
 }
 
 export async function rpcCreateGroupWithLimit(input: {
@@ -614,39 +709,22 @@ export async function rpcCreateGroupWithLimit(input: {
   name: string;
   subject?: string;
   grade?: string;
-  monthlyFeeEgp?: number;
-  sessionFeeEgp?: number;
+  capacity?: number | null;
 }): Promise<unknown> {
   const sb = await client();
+  const teacherId = requireTeacherId(input.teacherId);
   const name = input.name.trim();
   if (!name) throw new Error('اسم المجموعة مطلوب.');
 
-  const attempts: Record<string, unknown>[] = [
-    {
-      p_teacher_id: input.teacherId,
-      p_name: name,
-      p_subject: input.subject || null,
-      p_grade: input.grade || null,
-      p_monthly_fee_egp: input.monthlyFeeEgp ?? 0,
-      p_session_fee_egp: input.sessionFeeEgp ?? 0,
-    },
-    {
-      p_name: name,
-      p_subject: input.subject || null,
-      p_grade: input.grade || null,
-    },
-  ];
-
-  let lastError: unknown = null;
-  for (const params of attempts) {
-    const { data, error } = await sb.rpc('create_group_with_limit', params);
-    if (!error) return data;
-    lastError = error;
-    if (error.code !== 'PGRST202') {
-      throw new Error(translateSupabaseError(error));
-    }
-  }
-  throw new Error(translateSupabaseError(lastError));
+  const { data, error } = await sb.rpc('create_group_with_limit', {
+    p_teacher_id: teacherId,
+    p_name: name,
+    p_subject: input.subject?.trim() || null,
+    p_grade: input.grade?.trim() || null,
+    p_capacity: input.capacity && input.capacity > 0 ? Math.round(input.capacity) : null,
+  });
+  if (error) throw new Error(translateSupabaseError(error));
+  return data;
 }
 
 export async function rpcCreateExamWithLimit(input: {
@@ -656,85 +734,81 @@ export async function rpcCreateExamWithLimit(input: {
   examType: ExamType;
   maxScore: number;
   examDate?: string;
+  notes?: string;
 }): Promise<unknown> {
   if (!isAllowedExamType(input.examType)) {
     throw new Error('نوع الامتحان المسموح به هو اختيار من متعدد (mcq) أو مقالي (essay) فقط.');
   }
-  const sb = await client();
-  const attempts: Record<string, unknown>[] = [
-    {
-      p_teacher_id: input.teacherId,
-      p_group_id: input.groupId || null,
-      p_title: input.title.trim(),
-      p_exam_type: input.examType,
-      p_max_score: input.maxScore,
-      p_exam_date: input.examDate || null,
-    },
-    {
-      p_group_id: input.groupId || null,
-      p_title: input.title.trim(),
-      p_exam_type: input.examType,
-      p_max_score: input.maxScore,
-    },
-  ];
-
-  let lastError: unknown = null;
-  for (const params of attempts) {
-    const { data, error } = await sb.rpc('create_exam_with_limit', params);
-    if (!error) return data;
-    lastError = error;
-    if (error.code !== 'PGRST202') {
-      throw new Error(translateSupabaseError(error));
-    }
+  if (!input.groupId) {
+    throw new Error('يرجى اختيار المجموعة التي سيُعقد لها الامتحان.');
   }
-  throw new Error(translateSupabaseError(lastError));
+  const sb = await client();
+  const { data, error } = await sb.rpc('create_exam_with_limit', {
+    p_teacher_id: requireTeacherId(input.teacherId),
+    p_group_id: input.groupId,
+    p_title: input.title.trim(),
+    p_exam_type: input.examType,
+    p_exam_date: input.examDate || todayIso(),
+    p_max_score: input.maxScore,
+    p_notes: input.notes?.trim() || null,
+  });
+  if (error) throw new Error(translateSupabaseError(error));
+  return data;
 }
 
 export async function rpcRecordAttendanceIdempotent(input: {
+  teacherId?: string | null;
   studentId: string;
   groupId?: string | null;
   sessionId?: string | null;
   status?: 'present' | 'late' | 'absent';
+  method?: 'qr' | 'manual';
   clientActionId?: string;
   note?: string;
 }): Promise<unknown> {
   const sb = await client();
-  const actionId = input.clientActionId || crypto.randomUUID();
-  const attempts: Record<string, unknown>[] = [
-    {
-      p_student_id: input.studentId,
-      p_group_id: input.groupId || null,
-      p_session_id: input.sessionId || null,
-      p_status: input.status || 'present',
-      p_client_action_id: actionId,
-      p_note: input.note || null,
-    },
-    {
-      p_student_id: input.studentId,
-      p_session_id: input.sessionId || null,
-      p_status: input.status || 'present',
-      p_idempotency_key: actionId,
-    },
-    {
-      p_student_id: input.studentId,
-      p_group_id: input.groupId || null,
-      p_status: input.status || 'present',
-    },
-  ];
-
-  let lastError: unknown = null;
-  for (const params of attempts) {
-    const { data, error } = await sb.rpc('record_attendance_idempotent', params);
-    if (!error) return data;
-    lastError = error;
-    if (error.code !== 'PGRST202') {
-      throw new Error(translateSupabaseError(error));
-    }
+  const teacherId = requireTeacherId(input.teacherId);
+  if (!input.sessionId) {
+    throw new Error('يرجى اختيار الحصة لتسجيل الحضور.');
   }
-  throw new Error(translateSupabaseError(lastError));
+  const status = input.status || 'present';
+  const method = input.method || 'manual';
+
+  // "present" goes through the idempotent RPC (the server decides present/late from the session grace window).
+  if (status === 'present') {
+    const { data, error } = await sb.rpc('record_attendance_idempotent', {
+      p_teacher_id: teacherId,
+      p_session_id: input.sessionId,
+      p_student_id: input.studentId,
+      p_method: method,
+      p_client_action_id: input.clientActionId || crypto.randomUUID(),
+      p_client_scanned_at: new Date().toISOString(),
+    });
+    if (error) throw new Error(translateSupabaseError(error));
+    return data;
+  }
+
+  // Explicit "late"/"absent" are manual corrections made by staff.
+  const recordedBy = await currentUserId();
+  const { data, error } = await sb
+    .from('attendance')
+    .insert({
+      teacher_id: teacherId,
+      session_id: input.sessionId,
+      student_id: input.studentId,
+      status,
+      method: 'manual',
+      recorded_by: recordedBy,
+      note: input.note?.trim() || null,
+    })
+    .select('*')
+    .maybeSingle();
+  if (error) throw new Error(translateSupabaseError(error));
+  return data;
 }
 
 export async function rpcReversePaymentAtomic(input: {
+  teacherId?: string | null;
   paymentId: string;
   reason: string;
 }): Promise<unknown> {
@@ -742,25 +816,17 @@ export async function rpcReversePaymentAtomic(input: {
     paymentId: input.paymentId,
     reason: input.reason,
   });
-  if (!check.valid) {
+  if (check.valid === false) {
     throw new Error(check.error);
   }
   const sb = await client();
-  const attempts: Record<string, unknown>[] = [
-    { p_payment_id: input.paymentId, p_reason: check.reason },
-    { payment_id: input.paymentId, reason: check.reason },
-  ];
-
-  let lastError: unknown = null;
-  for (const params of attempts) {
-    const { data, error } = await sb.rpc('reverse_payment_atomic', params);
-    if (!error) return data;
-    lastError = error;
-    if (error.code !== 'PGRST202') {
-      throw new Error(translateSupabaseError(error));
-    }
-  }
-  throw new Error(translateSupabaseError(lastError));
+  const { data, error } = await sb.rpc('reverse_payment_atomic', {
+    p_teacher_id: requireTeacherId(input.teacherId),
+    p_payment_id: input.paymentId,
+    p_reason: check.reason,
+  });
+  if (error) throw new Error(translateSupabaseError(error));
+  return data;
 }
 
 // ==========================================
@@ -840,10 +906,10 @@ export async function fetchAdminTeachersOverview(): Promise<AdminTeacherOverview
   ]);
 
   return mergeTeacherOverviewFallback(
-    (teachersRes.data || []) as TeacherRow[],
+    ((teachersRes.data || []) as Raw[]).map(adaptTeacher),
     (profilesRes.data || []) as ProfileRow[],
-    (subsRes.data || []) as SubscriptionRow[],
-    (plansRes.data || []) as PlanRow[]
+    ((subsRes.data || []) as Raw[]).map(adaptSubscription),
+    ((plansRes.data || []) as Raw[]).map(adaptPlan)
   );
 }
 
@@ -896,6 +962,9 @@ export async function manageTeacherSubscription(input: {
   const sb = await ensureActiveAuthenticatedSession();
   const durationDays = Math.max(1, Math.round(Number(input.durationDays ?? 30)));
   const status = (input.status || 'active').trim();
+  if (!['active', 'expiring_soon', 'expired', 'suspended'].includes(status)) {
+    throw new Error('حالة الاشتراك غير صالحة. القيم المسموحة: active, expiring_soon, expired, suspended.');
+  }
 
   const toIntOrNull = (val: number | null | undefined) =>
     val === null || val === undefined || !Number.isFinite(Number(val))
@@ -918,14 +987,20 @@ export async function manageTeacherSubscription(input: {
   if (error.code === 'PGRST202') {
     const startsAt = new Date();
     const endsAt = new Date(startsAt.getTime() + durationDays * 24 * 60 * 60 * 1000);
-    const { error: legacyErr } = await sb.from('subscriptions').insert({
-      teacher_id: input.teacherId,
-      plan_id: input.planId,
-      status,
-      starts_at: startsAt.toISOString(),
-      ends_at: endsAt.toISOString(),
-      max_students: toIntOrNull(input.maxStudents),
-    });
+    const { error: legacyErr } = await sb.from('subscriptions').upsert(
+      {
+        teacher_id: input.teacherId,
+        plan_id: input.planId,
+        status,
+        starts_at: startsAt.toISOString(),
+        ends_at: endsAt.toISOString(),
+        max_students: toIntOrNull(input.maxStudents),
+        max_groups: toIntOrNull(input.maxGroups),
+        max_assistants: toIntOrNull(input.maxAssistants),
+        max_monthly_exams: toIntOrNull(input.maxExamsPerMonth),
+      },
+      { onConflict: 'teacher_id' }
+    );
     if (legacyErr) throw new Error(translateSupabaseError(legacyErr));
     return;
   }
@@ -969,10 +1044,10 @@ export async function fetchSuperAdminDashboardData(): Promise<{
   }
 
   return {
-    plans: (plansRes.data || []) as PlanRow[],
-    teachers: (teachersRes.data || []) as TeacherRow[],
+    plans: ((plansRes.data || []) as Raw[]).map(adaptPlan),
+    teachers: ((teachersRes.data || []) as Raw[]).map(adaptTeacher),
     teacherOverview,
-    subscriptions: (subsRes.data || []) as SubscriptionRow[],
+    subscriptions: ((subsRes.data || []) as Raw[]).map(adaptSubscription),
     platformPayments: (payRes.data || []) as PlatformPaymentRow[],
     invites: (invRes.data || []) as PortalInviteRow[],
     auditLogs: (auditRes.data || []) as AuditLogRow[],
@@ -1037,7 +1112,7 @@ function validateAndSerializePlanInput(input: PlanUpsertInput) {
   ) {
     return {
       ...basePayload,
-      max_exams_per_month: Math.round(Number(input.maxExamsPerMonth)),
+      max_monthly_exams: Math.round(Number(input.maxExamsPerMonth)),
     };
   }
 
@@ -1058,14 +1133,6 @@ export async function createPlan(input: PlanUpsertInput): Promise<void> {
   const payload = validateAndSerializePlanInput(input);
   const { error } = await sb.from('plans').insert(payload);
   if (error) {
-    if (error.code === '42703' && 'max_exams_per_month' in payload) {
-      const { max_exams_per_month: _ignored, ...basePayload } = payload as typeof payload & {
-        max_exams_per_month?: number;
-      };
-      const { error: retryErr } = await sb.from('plans').insert(basePayload);
-      if (retryErr) throw new Error(translateSupabaseError(retryErr));
-      return;
-    }
     throw new Error(translateSupabaseError(error));
   }
 }
@@ -1075,14 +1142,6 @@ export async function updatePlan(planId: string, input: PlanUpsertInput): Promis
   const payload = validateAndSerializePlanInput(input);
   const { error } = await sb.from('plans').update(payload).eq('id', planId);
   if (error) {
-    if (error.code === '42703' && 'max_exams_per_month' in payload) {
-      const { max_exams_per_month: _ignored, ...basePayload } = payload as typeof payload & {
-        max_exams_per_month?: number;
-      };
-      const { error: retryErr } = await sb.from('plans').update(basePayload).eq('id', planId);
-      if (retryErr) throw new Error(translateSupabaseError(retryErr));
-      return;
-    }
     throw new Error(translateSupabaseError(error));
   }
 }
@@ -1105,14 +1164,15 @@ export async function deletePlan(planId: string): Promise<void> {
 }
 
 async function sha256Hex(value: string): Promise<string> {
-  if (typeof crypto !== 'undefined' && crypto.subtle) {
-    const encoded = new TextEncoder().encode(value);
-    const hashBuffer = await crypto.subtle.digest('SHA-256', encoded);
-    return Array.from(new Uint8Array(hashBuffer))
-      .map((b) => b.toString(16).padStart(2, '0'))
-      .join('');
+  if (typeof crypto === 'undefined' || !crypto.subtle) {
+    // Never fall back to storing/sending the raw code: the DB only ever holds hashes.
+    throw new Error('المتصفح الحالي لا يدعم التشفير المطلوب. استخدم اتصال HTTPS ومتصفحاً حديثاً.');
   }
-  return value;
+  const encoded = new TextEncoder().encode(value);
+  const hashBuffer = await crypto.subtle.digest('SHA-256', encoded);
+  return Array.from(new Uint8Array(hashBuffer))
+    .map((b) => b.toString(16).padStart(2, '0'))
+    .join('');
 }
 
 export async function createPortalInvite(input: {
@@ -1122,36 +1182,27 @@ export async function createPortalInvite(input: {
   inviteCode?: string;
 }): Promise<{ inviteCode: string }> {
   const sb = await ensureActiveAuthenticatedSession();
-  const { data: sessionRes } = await sb.auth.getSession();
-  const actorUserId = sessionRes.session?.user?.id || null;
+  const actorUserId = await currentUserId();
 
-  const code =
-    input.inviteCode?.trim() ||
-    `FSW-${Math.random().toString(36).slice(2, 6).toUpperCase()}-${Date.now().toString().slice(-4)}`;
+  // portal_invites requires both the center and the student the guardian will be linked to.
+  const teacherId = requireTeacherId(input.teacherId);
+  if (!input.studentId) {
+    throw new Error('يرجى اختيار الطالب الذي ستُربط به دعوة ولي الأمر.');
+  }
+
+  // Cryptographically random code (the old Math.random() code was guessable). Only its hash is stored.
+  const code = input.inviteCode?.trim() || `FSW-${randomToken(3)}-${randomToken(3)}`;
   const codeHash = await sha256Hex(code);
   const expiresAt = new Date(Date.now() + 7 * 24 * 60 * 60 * 1000).toISOString();
 
   const { error } = await sb.from('portal_invites').insert({
-    teacher_id: input.teacherId || null,
-    student_id: input.studentId || null,
+    teacher_id: teacherId,
+    student_id: input.studentId,
     invite_code_hash: codeHash,
     expires_at: expiresAt,
     created_by: actorUserId,
   });
-
-  if (error) {
-    if (error.code === '42703') {
-      const { error: legacyErr } = await sb.from('portal_invites').insert({
-        role: input.role,
-        teacher_id: input.teacherId || null,
-        student_id: input.studentId || null,
-        invite_code: code,
-      });
-      if (legacyErr) throw new Error(translateSupabaseError(legacyErr));
-      return { inviteCode: code };
-    }
-    throw new Error(translateSupabaseError(error));
-  }
+  if (error) throw new Error(translateSupabaseError(error));
 
   return { inviteCode: code };
 }
@@ -1213,18 +1264,18 @@ export async function fetchCenterWorkspaceData(): Promise<{
     cardTemplatesRes,
     subsRes,
   ] = await Promise.all([
-    sb.from('students').select('*'),
+    sb.from('students').select('*').order('joined_at', { ascending: false }),
     sb.from('groups').select('*').order('created_at', { ascending: false }),
     sb.from('group_schedules').select('*'),
     sb.from('group_sessions').select('*').order('session_date', { ascending: false }).limit(50),
-    sb.from('attendance').select('*').limit(100),
+    sb.from('attendance').select('*').order('server_recorded_at', { ascending: false }).limit(100),
     sb.from('student_qr_tokens').select('*'),
     sb.from('student_charges').select('*').order('created_at', { ascending: false }).limit(100),
     sb.from('payments').select('*').order('paid_at', { ascending: false }).limit(100),
     sb.from('expenses').select('*').order('created_at', { ascending: false }).limit(80),
     sb.from('daily_closures').select('*').order('closure_date', { ascending: false }).limit(30),
     sb.from('exams').select('*').order('created_at', { ascending: false }),
-    sb.from('exam_scores').select('*').limit(150),
+    sb.from('exam_scores').select('*').order('updated_at', { ascending: false }).limit(150),
     sb.from('portal_invites').select('*').order('created_at', { ascending: false }),
     sb.from('guardian_links').select('*'),
     sb.from('message_templates').select('*'),
@@ -1233,50 +1284,60 @@ export async function fetchCenterWorkspaceData(): Promise<{
     sb.from('subscriptions').select('*, plans(*)').order('starts_at', { ascending: false }).limit(5),
   ]);
 
+  // Surface the first real failure (RLS / schema errors) instead of rendering an empty workspace silently.
+  const failed = [
+    studentsRes, groupsRes, schedulesRes, sessionsRes, attendanceRes, qrRes, chargesRes,
+    paymentsRes, expensesRes, closuresRes, examsRes, scoresRes, invitesRes, linksRes,
+    templatesRes, notifRes, cardTemplatesRes, subsRes,
+  ].find((r) => r.error);
+  if (failed?.error) {
+    throw new Error(translateSupabaseError(failed.error));
+  }
+
   return {
-    students: (studentsRes.data || []) as StudentRow[],
+    students: ((studentsRes.data || []) as Raw[]).map(adaptStudent),
     groups: (groupsRes.data || []) as GroupRow[],
     schedules: (schedulesRes.data || []) as GroupScheduleRow[],
     sessions: (sessionsRes.data || []) as GroupSessionRow[],
-    attendance: (attendanceRes.data || []) as AttendanceRow[],
-    qrTokens: (qrRes.data || []) as StudentQrTokenRow[],
+    attendance: ((attendanceRes.data || []) as Raw[]).map(adaptAttendance),
+    qrTokens: ((qrRes.data || []) as Raw[]).map(adaptQrToken),
     charges: (chargesRes.data || []) as StudentChargeRow[],
     payments: (paymentsRes.data || []) as PaymentRow[],
     expenses: (expensesRes.data || []) as ExpenseRow[],
-    dailyClosures: (closuresRes.data || []) as DailyClosureRow[],
+    dailyClosures: ((closuresRes.data || []) as Raw[]).map(adaptClosure),
     exams: (examsRes.data || []) as ExamRow[],
-    examScores: (scoresRes.data || []) as ExamScoreRow[],
+    examScores: ((scoresRes.data || []) as Raw[]).map(adaptScore),
     invites: (invitesRes.data || []) as PortalInviteRow[],
-    guardianLinks: (linksRes.data || []) as GuardianLinkRow[],
-    messageTemplates: (templatesRes.data || []) as MessageTemplateRow[],
+    guardianLinks: ((linksRes.data || []) as Raw[]).map(adaptGuardianLink),
+    messageTemplates: ((templatesRes.data || []) as Raw[]).map(adaptTemplate),
     notifications: (notifRes.data || []) as NotificationRow[],
-    cardTemplates: (cardTemplatesRes.data || []) as CardTemplateRow[],
-    subscriptions: (subsRes.data || []) as SubscriptionRow[],
+    cardTemplates: ((cardTemplatesRes.data || []) as Raw[]).map(adaptCardTemplate),
+    subscriptions: ((subsRes.data || []) as Raw[]).map(adaptSubscription),
   };
 }
 
 export async function createGroupSession(input: {
+  teacherId?: string | null;
   groupId: string;
   sessionDate: string;
-  topic?: string;
+  startTime: string;
+  endTime: string;
 }): Promise<void> {
   const sb = await client();
+  if (!input.startTime || !input.endTime) {
+    throw new Error('يرجى تحديد وقت بداية ونهاية الحصة.');
+  }
+  if (input.endTime <= input.startTime) {
+    throw new Error('وقت نهاية الحصة يجب أن يكون بعد وقت البداية.');
+  }
   const { error } = await sb.from('group_sessions').insert({
+    teacher_id: requireTeacherId(input.teacherId),
     group_id: input.groupId,
     session_date: input.sessionDate,
-    topic: input.topic?.trim() || null,
+    start_time: input.startTime,
+    end_time: input.endTime,
   });
-  if (error) {
-    if (error.code === '42703') {
-      const { error: retryErr } = await sb.from('group_sessions').insert({
-        group_id: input.groupId,
-        session_date: input.sessionDate,
-      });
-      if (retryErr) throw new Error(translateSupabaseError(retryErr));
-      return;
-    }
-    throw new Error(translateSupabaseError(error));
-  }
+  if (error) throw new Error(translateSupabaseError(error));
 }
 
 export async function createStudentCharge(input: {
@@ -1284,13 +1345,20 @@ export async function createStudentCharge(input: {
   teacherId?: string | null;
   title: string;
   amountEgp: number;
+  dueDate?: string;
+  chargeType?: 'monthly' | 'session' | 'booklet' | 'exam_fee' | 'other';
 }): Promise<void> {
   const sb = await client();
+  if (!(input.amountEgp > 0)) throw new Error('مبلغ الرسوم يجب أن يكون أكبر من صفر.');
+  if (!input.title.trim()) throw new Error('عنوان الرسوم مطلوب.');
   const { error } = await sb.from('student_charges').insert({
+    teacher_id: requireTeacherId(input.teacherId),
     student_id: input.studentId,
-    teacher_id: input.teacherId || undefined,
+    charge_type: input.chargeType || 'other',
     title: input.title.trim(),
     amount: input.amountEgp,
+    due_date: input.dueDate || todayIso(),
+    created_by: await currentUserId(),
   });
   if (error) throw new Error(translateSupabaseError(error));
 }
@@ -1303,12 +1371,16 @@ export async function recordStudentPayment(input: {
   notes?: string;
 }): Promise<void> {
   const sb = await client();
+  if (!(input.amountEgp > 0)) throw new Error('مبلغ الدفعة يجب أن يكون أكبر من صفر.');
+  const allowed = ['cash', 'vodafone_cash', 'instapay', 'bank_transfer', 'other'];
+  const method = allowed.includes(input.paymentMethod) ? input.paymentMethod : 'other';
   const { error } = await sb.from('payments').insert({
+    teacher_id: requireTeacherId(input.teacherId),
     student_id: input.studentId,
-    teacher_id: input.teacherId || undefined,
     amount: input.amountEgp,
-    payment_method: input.paymentMethod,
+    payment_method: method,
     notes: input.notes?.trim() || null,
+    recorded_by: await currentUserId(),
   });
   if (error) throw new Error(translateSupabaseError(error));
 }
@@ -1318,13 +1390,18 @@ export async function createExpense(input: {
   title: string;
   category: string;
   amountEgp: number;
+  expenseDate?: string;
 }): Promise<void> {
   const sb = await client();
+  if (!(input.amountEgp > 0)) throw new Error('مبلغ المصروف يجب أن يكون أكبر من صفر.');
+  if (!input.title.trim()) throw new Error('بيان المصروف مطلوب.');
   const { error } = await sb.from('expenses').insert({
-    teacher_id: input.teacherId || undefined,
+    teacher_id: requireTeacherId(input.teacherId),
     title: input.title.trim(),
-    category: input.category.trim(),
+    category: input.category.trim() || 'عام',
     amount: input.amountEgp,
+    expense_date: input.expenseDate || todayIso(),
+    created_by: await currentUserId(),
   });
   if (error) throw new Error(translateSupabaseError(error));
 }
@@ -1334,82 +1411,71 @@ export async function createDailyClosure(input: {
   closureDate: string;
   totalIncomeEgp: number;
   totalExpensesEgp: number;
+  countedCashEgp?: number;
   notes?: string;
 }): Promise<void> {
   const sb = await client();
-  const { error } = await sb.from('daily_closures').insert({
-    teacher_id: input.teacherId || undefined,
-    closure_date: input.closureDate,
-    total_income_egp: input.totalIncomeEgp,
-    total_expenses_egp: input.totalExpensesEgp,
-    net_cash_egp: input.totalIncomeEgp - input.totalExpensesEgp,
-    notes: input.notes?.trim() || null,
-  });
-  if (error) {
-    if (error.code === '42703') {
-      const summaryNote =
-        input.notes?.trim() ||
-        `إيراد: ${input.totalIncomeEgp} | مصروف: ${input.totalExpensesEgp} | صافي: ${
-          input.totalIncomeEgp - input.totalExpensesEgp
-        }`;
-      const { error: retryErr } = await sb.from('daily_closures').insert({
-        teacher_id: input.teacherId || undefined,
-        closure_date: input.closureDate,
-        notes: summaryNote,
-      });
-      if (retryErr) throw new Error(translateSupabaseError(retryErr));
-      return;
-    }
-    throw new Error(translateSupabaseError(error));
+  const expected = Math.round((input.totalIncomeEgp - input.totalExpensesEgp) * 100) / 100;
+  const counted = input.countedCashEgp ?? expected;
+  if (!Number.isFinite(counted) || counted < 0) {
+    throw new Error('النقدية المعدودة يجب أن تكون رقماً أكبر من أو يساوي صفر.');
   }
+  const { error } = await sb.from('daily_closures').insert({
+    teacher_id: requireTeacherId(input.teacherId),
+    closure_date: input.closureDate,
+    expected_cash: expected,
+    counted_cash: counted,
+    difference: Math.round((counted - expected) * 100) / 100,
+    notes: input.notes?.trim() || null,
+    closed_by: await currentUserId(),
+  });
+  if (error) throw new Error(translateSupabaseError(error));
 }
 
 export async function recordExamScore(input: {
+  teacherId?: string | null;
   examId: string;
   studentId: string;
   score: number;
   notes?: string;
 }): Promise<void> {
   const sb = await client();
+  if (!Number.isFinite(input.score) || input.score < 0) {
+    throw new Error('الدرجة يجب أن تكون رقماً أكبر من أو يساوي صفر.');
+  }
   const { error } = await sb.from('exam_scores').insert({
+    teacher_id: requireTeacherId(input.teacherId),
     exam_id: input.examId,
     student_id: input.studentId,
     score: input.score,
-    notes: input.notes?.trim() || null,
+    note: input.notes?.trim() || null,
+    recorded_by: await currentUserId(),
   });
-  if (error) {
-    if (error.code === '42703') {
-      const { error: retryErr } = await sb.from('exam_scores').insert({
-        exam_id: input.examId,
-        student_id: input.studentId,
-        score: input.score,
-      });
-      if (retryErr) throw new Error(translateSupabaseError(retryErr));
-      return;
-    }
-    throw new Error(translateSupabaseError(error));
-  }
+  if (error) throw new Error(translateSupabaseError(error));
 }
 
-export async function generateStudentQrToken(studentId: string): Promise<void> {
+export async function generateStudentQrToken(
+  studentId: string,
+  teacherId?: string | null
+): Promise<void> {
   const sb = await client();
-  const token = `QR-${studentId.slice(0, 8)}-${crypto.randomUUID().slice(0, 8).toUpperCase()}`;
+  const tid = requireTeacherId(teacherId);
+
+  // Only one active token per student: revoke the previous ones first.
+  const { error: revokeErr } = await sb
+    .from('student_qr_tokens')
+    .update({ is_active: false, revoked_at: new Date().toISOString() })
+    .eq('student_id', studentId)
+    .eq('is_active', true);
+  if (revokeErr) throw new Error(translateSupabaseError(revokeErr));
+
   const { error } = await sb.from('student_qr_tokens').insert({
+    teacher_id: tid,
     student_id: studentId,
-    token,
+    token_value: `QR-${randomToken(16)}`,
     is_active: true,
   });
-  if (error) {
-    if (error.code === '42703') {
-      const { error: retryErr } = await sb.from('student_qr_tokens').insert({
-        student_id: studentId,
-        is_active: true,
-      });
-      if (retryErr) throw new Error(translateSupabaseError(retryErr));
-      return;
-    }
-    throw new Error(translateSupabaseError(error));
-  }
+  if (error) throw new Error(translateSupabaseError(error));
 }
 
 // ==========================================
@@ -1439,13 +1505,13 @@ export async function fetchStudentPortalData(): Promise<{
   ]);
 
   return {
-    student: (stuRes.data as StudentRow | null) ?? null,
+    student: stuRes.data ? adaptStudent(stuRes.data as Raw) : null,
     groups: (grpRes.data || []) as GroupRow[],
-    attendance: (attRes.data || []) as AttendanceRow[],
+    attendance: ((attRes.data || []) as Raw[]).map(adaptAttendance),
     charges: (chgRes.data || []) as StudentChargeRow[],
     payments: (payRes.data || []) as PaymentRow[],
-    scores: (scrRes.data || []) as ExamScoreRow[],
-    qrTokens: (qrRes.data || []) as StudentQrTokenRow[],
+    scores: ((scrRes.data || []) as Raw[]).map(adaptScore),
+    qrTokens: ((qrRes.data || []) as Raw[]).map(adaptQrToken),
     notifications: (notRes.data || []) as NotificationRow[],
   };
 }
@@ -1471,12 +1537,12 @@ export async function fetchGuardianPortalData(): Promise<{
   ]);
 
   return {
-    links: (linksRes.data || []) as GuardianLinkRow[],
-    students: (studentsRes.data || []) as StudentRow[],
-    attendance: (attRes.data || []) as AttendanceRow[],
+    links: ((linksRes.data || []) as Raw[]).map(adaptGuardianLink),
+    students: ((studentsRes.data || []) as Raw[]).map(adaptStudent),
+    attendance: ((attRes.data || []) as Raw[]).map(adaptAttendance),
     charges: (chgRes.data || []) as StudentChargeRow[],
     payments: (payRes.data || []) as PaymentRow[],
-    scores: (scrRes.data || []) as ExamScoreRow[],
+    scores: ((scrRes.data || []) as Raw[]).map(adaptScore),
     notifications: (notRes.data || []) as NotificationRow[],
   };
 }

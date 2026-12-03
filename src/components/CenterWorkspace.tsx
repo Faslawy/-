@@ -118,10 +118,10 @@ export function CenterWorkspace({
   const [grpName, setGrpName] = useState('');
   const [grpSubject, setGrpSubject] = useState('');
   const [grpGrade, setGrpGrade] = useState('');
-  const [grpMonthlyFee, setGrpMonthlyFee] = useState('0');
   const [sessionGroupId, setSessionGroupId] = useState('');
   const [sessionDate, setSessionDate] = useState(new Date().toISOString().slice(0, 10));
-  const [sessionTopic, setSessionTopic] = useState('');
+  const [sessionStart, setSessionStart] = useState('16:00');
+  const [sessionEnd, setSessionEnd] = useState('18:00');
 
   // Attendance Form
   const [attStudentId, setAttStudentId] = useState('');
@@ -149,7 +149,7 @@ export function CenterWorkspace({
   const [scoreValue, setScoreValue] = useState('');
 
   // Invite Form
-  const [inviteTargetRole, setInviteTargetRole] = useState<UserRole>('student');
+  const [inviteTargetRole, setInviteTargetRole] = useState<UserRole>('guardian');
   const [inviteStudentId, setInviteStudentId] = useState('');
 
   const can = useCallback(
@@ -239,7 +239,6 @@ export function CenterWorkspace({
         name: grpName,
         subject: grpSubject,
         grade: grpGrade,
-        monthlyFeeEgp: Number(grpMonthlyFee) || 0,
       });
       setSuccessMsg('تم إنشاء المجموعة بنجاح.');
       setGrpName('');
@@ -262,12 +261,13 @@ export function CenterWorkspace({
     }
     try {
       await createGroupSession({
+        teacherId: session.teacherId,
         groupId: sessionGroupId,
         sessionDate,
-        topic: sessionTopic,
+        startTime: sessionStart,
+        endTime: sessionEnd,
       });
       setSuccessMsg('تمت إضافة الحصة بنجاح.');
-      setSessionTopic('');
       await loadData();
     } catch (err) {
       setErrorMsg(err instanceof Error ? err.message : 'تعذر إضافة الحصة.');
@@ -282,6 +282,10 @@ export function CenterWorkspace({
       setErrorMsg('يرجى اختيار الطالب أولاً.');
       return;
     }
+    if (!attSessionId) {
+      setErrorMsg('يرجى اختيار الحصة لتسجيل الحضور.');
+      return;
+    }
     const debt = studentDebtMap.get(attStudentId) || 0;
     const elig = evaluateAttendanceEligibility({
       studentId: attStudentId,
@@ -294,6 +298,7 @@ export function CenterWorkspace({
     }
     try {
       await rpcRecordAttendanceIdempotent({
+        teacherId: session.teacherId,
         studentId: attStudentId,
         groupId: attGroupId || null,
         sessionId: attSessionId || null,
@@ -364,6 +369,7 @@ export function CenterWorkspace({
     setSuccessMsg(null);
     try {
       await rpcReversePaymentAtomic({
+        teacherId: session.teacherId,
         paymentId: reverseTarget.id,
         reason: reverseReason,
       });
@@ -423,8 +429,12 @@ export function CenterWorkspace({
       examType,
       maxScore: Number(examMaxScore) || 0,
     });
-    if (!check.valid) {
+    if (check.valid === false) {
       setErrorMsg(check.reason);
+      return;
+    }
+    if (!examGroupId) {
+      setErrorMsg('يرجى اختيار المجموعة التي سيُعقد لها الامتحان.');
       return;
     }
     try {
@@ -453,6 +463,7 @@ export function CenterWorkspace({
     }
     try {
       await recordExamScore({
+        teacherId: session.teacherId,
         examId: scoreExamId,
         studentId: scoreStudentId,
         score: Number(scoreValue) || 0,
@@ -469,6 +480,10 @@ export function CenterWorkspace({
     e.preventDefault();
     setErrorMsg(null);
     setSuccessMsg(null);
+    if (!inviteStudentId) {
+      setErrorMsg('يرجى اختيار الطالب الذي ستُربط به دعوة ولي الأمر.');
+      return;
+    }
     try {
       const { inviteCode } = await createPortalInvite({
         role: inviteTargetRole,
@@ -805,19 +820,6 @@ export function CenterWorkspace({
                     className="w-full min-h-[44px] px-3 rounded-xl border border-slate-300 bg-white text-sm"
                   />
                 </div>
-                <div className="space-y-1">
-                  <label htmlFor="grp-fee" className="text-xs font-bold text-slate-700">
-                    الاشتراك الشهري (ج.م)
-                  </label>
-                  <input
-                    id="grp-fee"
-                    type="number"
-                    min="0"
-                    value={grpMonthlyFee}
-                    onChange={(e) => setGrpMonthlyFee(e.target.value)}
-                    className="w-full min-h-[44px] px-3 rounded-xl border border-slate-300 bg-white text-sm font-mono-num"
-                  />
-                </div>
                 <button
                   type="submit"
                   className="min-h-[44px] px-5 rounded-xl bg-[#0240A8] hover:bg-[#0A66FF] text-white text-sm font-bold transition-colors"
@@ -862,15 +864,29 @@ export function CenterWorkspace({
                 />
               </div>
               <div className="space-y-1">
-                <label htmlFor="ses-topic" className="text-xs font-bold text-slate-700">
-                  موضوع الحصة
+                <label htmlFor="ses-start" className="text-xs font-bold text-slate-700">
+                  من الساعة
                 </label>
                 <input
-                  id="ses-topic"
-                  type="text"
-                  value={sessionTopic}
-                  onChange={(e) => setSessionTopic(e.target.value)}
-                  className="w-full min-h-[44px] px-3 rounded-xl border border-slate-300 bg-white text-sm"
+                  id="ses-start"
+                  type="time"
+                  required
+                  value={sessionStart}
+                  onChange={(e) => setSessionStart(e.target.value)}
+                  className="w-full min-h-[44px] px-3 rounded-xl border border-slate-300 bg-white text-sm font-mono-num"
+                />
+              </div>
+              <div className="space-y-1">
+                <label htmlFor="ses-end" className="text-xs font-bold text-slate-700">
+                  إلى الساعة
+                </label>
+                <input
+                  id="ses-end"
+                  type="time"
+                  required
+                  value={sessionEnd}
+                  onChange={(e) => setSessionEnd(e.target.value)}
+                  className="w-full min-h-[44px] px-3 rounded-xl border border-slate-300 bg-white text-sm font-mono-num"
                 />
               </div>
               <button
@@ -892,7 +908,7 @@ export function CenterWorkspace({
                       <li key={g.id} className="py-2.5 flex justify-between">
                         <span className="font-bold">{g.name}</span>
                         <span className="font-mono-num text-[#0240A8]">
-                          {formatEgp(g.monthly_fee_egp)}
+                          {g.grade || g.subject || '—'}
                         </span>
                       </li>
                     ))}
@@ -908,7 +924,7 @@ export function CenterWorkspace({
                   <ul className="divide-y divide-slate-200 text-sm">
                     {sessions.map((s) => (
                       <li key={s.id} className="py-2.5 flex justify-between">
-                        <span>{s.topic || 'حصة دراسية'}</span>
+                        <span>{(s.start_time || '').slice(0, 5) || 'حصة دراسية'}</span>
                         <span className="text-xs text-slate-500 font-mono-num">
                           {s.session_date || '—'}
                         </span>
@@ -978,10 +994,10 @@ export function CenterWorkspace({
                   onChange={(e) => setAttSessionId(e.target.value)}
                   className="w-full min-h-[44px] px-3 rounded-xl border border-slate-300 bg-white text-sm"
                 >
-                  <option value="">اختياري...</option>
+                  <option value="">اختر الحصة...</option>
                   {sessions.map((s) => (
                     <option key={s.id} value={s.id}>
-                      {s.session_date} — {s.topic || 'حصة'}
+                      {s.session_date} — {(s.start_time || '').slice(0, 5) || 'حصة'}
                     </option>
                   ))}
                 </select>
@@ -1143,8 +1159,9 @@ export function CenterWorkspace({
                     className="min-h-[44px] px-3 rounded-xl border border-slate-300 bg-white text-sm"
                   >
                     <option value="cash">نقدي</option>
-                    <option value="wallet">محفظة إلكترونية</option>
-                    <option value="transfer">تحويل بنكي</option>
+                    <option value="vodafone_cash">فودافون كاش</option>
+                    <option value="instapay">إنستاباي</option>
+                    <option value="bank_transfer">تحويل بنكي</option>
                   </select>
                   <button
                     type="submit"
@@ -1309,7 +1326,7 @@ export function CenterWorkspace({
                   onChange={(e) => setExamGroupId(e.target.value)}
                   className="w-full min-h-[44px] px-3 rounded-xl border border-slate-300 bg-white text-sm"
                 >
-                  <option value="">عام...</option>
+                  <option value="">اختر المجموعة...</option>
                   {groups.map((g) => (
                     <option key={g.id} value={g.id}>
                       {g.name}
@@ -1412,14 +1429,12 @@ export function CenterWorkspace({
                   onChange={(e) => setInviteTargetRole(e.target.value as UserRole)}
                   className="w-full min-h-[44px] px-3 rounded-xl border border-slate-300 bg-white text-sm"
                 >
-                  <option value="assistant">مساعد مدرس</option>
-                  <option value="student">طالب</option>
                   <option value="guardian">ولي أمر</option>
                 </select>
               </div>
               <div className="space-y-1">
                 <label htmlFor="c-inv-stu" className="text-xs font-bold text-slate-700">
-                  الطالب المرتبط (للطالب / ولي الأمر)
+                  الطالب المرتبط بولي الأمر
                 </label>
                 <select
                   id="c-inv-stu"
@@ -1427,7 +1442,7 @@ export function CenterWorkspace({
                   onChange={(e) => setInviteStudentId(e.target.value)}
                   className="w-full min-h-[44px] px-3 rounded-xl border border-slate-300 bg-white text-sm"
                 >
-                  <option value="">— اختياري —</option>
+                  <option value="">اختر الطالب...</option>
                   {students.map((st) => (
                     <option key={st.id} value={st.id}>
                       {st.full_name || st.name}
@@ -1491,7 +1506,7 @@ export function CenterWorkspace({
           studentName={qrStudent.full_name || qrStudent.name || '—'}
           tokenValue={qrStudentToken}
           onRegenerate={async () => {
-            await generateStudentQrToken(qrStudent.id);
+            await generateStudentQrToken(qrStudent.id, session.teacherId);
             await loadData();
           }}
           onClose={() => setQrStudent(null)}

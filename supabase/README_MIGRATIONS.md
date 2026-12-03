@@ -1,6 +1,8 @@
 # سجل ترحيلات قاعدة بيانات فصلاوي (Supabase: axhfjaytznwzbbvqlrjq)
 
-## حالة الإنتاج الحالية (تم التحقق منها بتاريخ 2 ديسمبر 2026)
+## حالة الإنتاج الحالية (تم فحصها فعلياً بتاريخ 2 ديسمبر 2026)
+
+> **تصحيح:** الفحص المباشر للقاعدة أظهر أن الترحيل `010` **لم يكن مُطبَّقاً** (لا يوجد `approval_status` في `profiles` أو `teachers`، ولا دوال `submit_teacher_registration` / `admin_*`). كذلک لا توجد سياسة `SELECT` على جدول `plans`. راجع القسم الأخير.
 
 قاعدة البيانات الحية `Faslawy 3` (`https://axhfjaytznwzbbvqlrjq.supabase.co`) تحتوي بالفعل على جميع الترحيلات التالية ولا يجوز إعادة تشغيل `db reset` أو إعادة تطبيق المخطط المبدئي:
 
@@ -34,3 +36,24 @@
 - **حماية صارمة للصلاحيات ضد التعديل الذاتي**: إزالة الاعتماد على `current_user` تماماً داخل دوال `SECURITY DEFINER`، واستخدام `auth.uid()` وبيانات JWT و`session_user` و`current_setting('role', true)` عبر محفزات `BEFORE INSERT OR UPDATE` على `profiles` و`teachers`، بالإضافة إلى محفزات `BEFORE INSERT OR UPDATE OR DELETE` وسياسات `RESTRICTIVE` على جميع الجداول التشغيلية للمركز.
 - **إصلاح `plans` وإدارة المالك الكاملة**: منح صلاحيات `plans` لـ `super_admin` فقط، وتوفير دوال `submit_teacher_registration`, `admin_list_teachers_overview`, `admin_review_teacher_application`, `admin_manage_teacher_subscription` مع محولات آمنة لسجلات `audit_logs` و`notifications`.
 
+
+
+## المراجعة الثالثة للترحيل 010 (متوافقة مع المخطط الحي)
+
+التعديلات التي أُجريت على الملف قبل تطبيقه (لم يُنفَّذ على القاعدة بعد):
+
+- **منع الأعمدة المكررة**: القاعدة الحية فيها أصلاً `plans.max_monthly_exams` و`subscriptions.max_students/max_groups/max_assistants/max_monthly_exams` و`teachers.contact_phone`، وهي التي تقرأها محفزات `trg_enforce_limit_*` الموجودة. أُلغيت الأعمدة المكررة (`custom_max_*` و`max_exams_per_month` و`teachers.phone`) حتى لا تُحفظ الحدود في أعمدة لا يقرؤها أحد.
+- **حالات الاشتراك** مطابقة لقيد `subscriptions_status_check`: `active / expiring_soon / expired / suspended` (كانت `trialing / past_due / canceled` ستفشل).
+- **سياسة قراءة `plans`**: أُضيفت `plans_select_published` (كانت RLS مفعّلة بلا أي سياسة قراءة، فلا يرى أحد الباقات).
+- **محفّز `auth.users`** لا يمنع إنشاء الحساب إذا فشل تسجيل المدرس (يُسجَّل تحذير فقط، والتطبيق يعيد المحاولة عند أول دخول).
+- أُزيل محفز `trg_enforce_monthly_exam_quota` المكرر لأن `trg_enforce_limit_exams` يغطيه.
+
+## توافق الواجهة مع المخطط الحي
+
+الواجهة كانت تستدعي دوال RPC بوسائط وأسماء أعمدة مختلفة عن القاعدة. تم تعديل `src/lib/supabaseService.ts` ليطابق التواقيع الفعلية:
+`create_student_with_limit(p_teacher_id, p_numeric_code, p_name, p_grade, p_guardian_phone, p_notes)` و`create_group_with_limit(..., p_capacity)` و`create_exam_with_limit(..., p_exam_date, p_max_score, p_notes)` و`record_attendance_idempotent(p_teacher_id, p_session_id, p_student_id, p_method, p_client_action_id, p_client_scanned_at)` و`redeem_portal_invite_atomic(p_invite_code_hash, p_guardian_user_id, p_display_name, p_phone)` و`reverse_payment_atomic(p_teacher_id, p_payment_id, p_reason)`.
+
+## تم التطبيق
+
+تم تطبيق الترحيل `010` (المراجعة الثالثة) على القاعدة الحية `axhfjaytznwzbbvqlrjq` بنجاح، وتم التحقق: المالك ما زال `super_admin/active/approved`، والدوال الأربع الجديدة موجودة، وسياسة `plans_select_published` فعّالة، والدوال الست الأساسية ما زالت قابلة للتنفيذ لـ `authenticated`.
+تعديلان أُضيفا أثناء المراجعة: إعادة منح `EXECUTE` للدوال الست في مخطط `private` (كان `REVOKE ALL` سيعطّلها)، واستثناء في محفز الحماية يسمح لولي الأمر باسترداد دعوته.

@@ -60,9 +60,13 @@ async function startServer(): Promise<void> {
     const distPath = path.resolve(__dirname, 'dist');
     if (fs.existsSync(distPath)) {
       app.use(express.static(distPath));
-      app.get('/{*splat}', (_req, res) => {
+      // Express 4 syntax: '/{*splat}' is Express 5 only and never matches here.
+      app.get('*', (req, res, next) => {
+        if (req.path.startsWith('/api/')) return next();
         res.sendFile(path.join(distPath, 'index.html'));
       });
+    } else {
+      console.warn('dist/ not found. Run "npm run build" before starting in production.');
     }
   }
 

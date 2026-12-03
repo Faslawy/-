@@ -81,3 +81,18 @@ test('Migration 010 Revision 2 restricts unapproved teachers across tenant table
   assert.equal(/\bTRUNCATE\b/i.test(sql), false);
   assert.equal(/\bDELETE\s+FROM\b/i.test(sql), false);
 });
+
+test('Migration 010 Revision 3 is aligned with the live schema', () => {
+  // no duplicate quota columns: the live tables already have max_monthly_exams / max_* on subscriptions
+  assert.equal(/ADD COLUMN IF NOT EXISTS (custom_max_|max_exams_per_month)/i.test(sqlNoComments), false);
+  assert.match(sqlNoComments, /max_monthly_exams = p_max_exams/);
+  // subscription statuses must match subscriptions_status_check in the live DB
+  assert.match(sqlNoComments, /NOT IN \('active', 'expiring_soon', 'expired', 'suspended'\)/);
+  assert.equal(/trialing|past_due/i.test(sqlNoComments), false);
+  // teachers.contact_phone is the real phone column
+  assert.match(sqlNoComments, /contact_phone/);
+  // plans previously had no SELECT policy at all (RLS enabled => unreadable)
+  assert.match(sqlNoComments, /CREATE POLICY "plans_select_published"/);
+  // a failing registration trigger must never block sign-up
+  assert.match(sqlNoComments, /EXCEPTION WHEN OTHERS THEN/);
+});

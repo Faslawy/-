@@ -48,6 +48,50 @@ export interface PrintableStudentCard {
   teacherName: string;
 }
 
+/**
+ * The live DB stores assistant permissions as rows (permission_key, enabled)
+ * using these keys. The UI works with the coarser can_* flags below.
+ */
+export const DB_PERMISSION_KEYS = [
+  'attendance_scan',
+  'attendance_edit',
+  'students_manage',
+  'groups_manage',
+  'finance_collect',
+  'finance_expenses',
+  'finance_daily_close',
+  'finance_profit_reports',
+  'exams_manage',
+  'whatsapp_prepare',
+  'portal_invites',
+] as const;
+
+export function mapDbPermissionsToSet(
+  rows: ReadonlyArray<{ permission_key?: unknown; enabled?: unknown }>
+): AssistantPermissionSet {
+  const on = new Set<string>();
+  for (const row of rows) {
+    if (typeof row.permission_key === 'string' && row.enabled === true) {
+      on.add(row.permission_key);
+    }
+  }
+  const any = (...keys: string[]) => keys.some((k) => on.has(k));
+  return {
+    can_manage_students: any('students_manage'),
+    can_manage_groups: any('groups_manage'),
+    can_record_attendance: any('attendance_scan', 'attendance_edit'),
+    can_manage_finance: any(
+      'finance_collect',
+      'finance_expenses',
+      'finance_daily_close',
+      'finance_profit_reports'
+    ),
+    can_manage_exams: any('exams_manage'),
+    can_manage_comms: any('whatsapp_prepare', 'portal_invites'),
+    can_print_cards: any('students_manage'),
+  };
+}
+
 export function isValidRole(role: unknown): role is UserRole {
   return typeof role === 'string' && (ALLOWED_ROLES as readonly string[]).includes(role);
 }
@@ -110,10 +154,7 @@ export function evaluateAttendanceEligibility(input: {
   isActiveStudent?: boolean;
 }): { allowed: boolean; debtNotice: string | null } {
   if (!input.studentId || !input.studentId.trim()) {
-    return { allowed: false, reason: 'معرف الطالب غير صالح.' } as unknown as {
-      allowed: boolean;
-      debtNotice: string | null;
-    };
+    return { allowed: false, debtNotice: 'معرف الطالب غير صالح.' };
   }
   if (input.isActiveStudent === false) {
     return {
@@ -177,7 +218,8 @@ export function checkPlanQuota(input: {
   currentCount: number;
   limit: number | null | undefined;
 }): { allowed: boolean; remaining: number | null } {
-  if (input.limit === null || input.limit === undefined || input.limit <= 0) {
+  // null/undefined = unlimited. A limit of 0 means "none allowed" (e.g. a plan with no assistants).
+  if (input.limit === null || input.limit === undefined || !Number.isFinite(input.limit)) {
     return { allowed: true, remaining: null };
   }
   const remaining = Math.max(0, input.limit - input.currentCount);
@@ -237,6 +279,9 @@ export function translateSupabaseError(error: unknown): string {
     }
     return `غير مصرح لك بتنفيذ هذه العملية (${msg}).`;
   }
+  if (upper.includes('RATE LIMIT') || upper.includes('RATE_LIMIT') || upper.includes('TOO MANY REQUESTS') || code === '429') {
+    return 'تم إرسال عدة محاولات خلال وقت قصير. يرجى الانتظار قليلاً ثم المحاولة مجدداً.';
+  }
   if (upper.includes('LIMIT') || upper.includes('QUOTA') || upper.includes('SUBSCRIPTION')) {
     return 'تم الوصول إلى الحد الأقصى المسموح به في الباقة الحالية.';
   }
@@ -248,9 +293,6 @@ export function translateSupabaseError(error: unknown): string {
   }
   if (upper.includes('USER ALREADY REGISTERED') || upper.includes('ALREADY REGISTERED')) {
     return 'هذا البريد الإلكتروني مسجل بالفعل. يمكنك تسجيل الدخول أو استعادة كلمة المرور.';
-  }
-  if (upper.includes('RATE LIMIT') || upper.includes('TOO MANY REQUESTS') || code === '429') {
-    return 'تم إرسال عدة محاولات خلال وقت قصير. يرجى الانتظار قليلاً ثم المحاولة مجدداً.';
   }
   if (upper.includes('FAILED TO FETCH') || upper.includes('NETWORK')) {
     return 'تعذر إتمام الطلب حالياً. تحقق من اتصال الإنترنت وحاول مجدداً.';
@@ -381,9 +423,12 @@ export const TEACHER_STATUS_LABELS_AR: Record<TeacherApprovalStatus, string> = {
 
 export const SUBSCRIPTION_STATUS_LABELS_AR: Record<string, string> = {
   active: 'نشط',
+  expiring_soon: 'قارب على الانتهاء',
+  expired: 'منتهي',
+  suspended: 'موقوف',
+  // legacy labels kept so older rows still render
   trialing: 'تجريبي',
   past_due: 'متأخر السداد',
-  expired: 'منتهي',
   canceled: 'ملغي',
 };
 
@@ -518,9 +563,13 @@ export function resolveEffectiveTeacherQuotas(input: {
     max_groups?: number | null;
     max_assistants?: number | null;
     max_exams_per_month?: number | null;
+    max_monthly_exams?: number | null;
   } | null;
   subscription?: {
     max_students?: number | null;
+    max_groups?: number | null;
+    max_assistants?: number | null;
+    max_monthly_exams?: number | null;
     custom_max_students?: number | null;
     custom_max_groups?: number | null;
     custom_max_assistants?: number | null;
@@ -541,12 +590,21 @@ export function resolveEffectiveTeacherQuotas(input: {
       input.subscription?.max_students ??
       input.plan?.max_students ??
       null,
-    maxGroups: input.subscription?.custom_max_groups ?? input.plan?.max_groups ?? null,
+    maxGroups:
+      input.subscription?.custom_max_groups ??
+      input.subscription?.max_groups ??
+      input.plan?.max_groups ??
+      null,
     maxAssistants:
-      input.subscription?.custom_max_assistants ?? input.plan?.max_assistants ?? null,
+      input.subscription?.custom_max_assistants ??
+      input.subscription?.max_assistants ??
+      input.plan?.max_assistants ??
+      null,
     maxExamsPerMonth:
       input.subscription?.custom_max_exams ??
+      input.subscription?.max_monthly_exams ??
       input.teacher?.max_exams_per_month ??
+      input.plan?.max_monthly_exams ??
       input.plan?.max_exams_per_month ??
       null,
   };

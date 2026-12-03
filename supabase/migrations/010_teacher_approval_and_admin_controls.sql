@@ -1,5 +1,5 @@
 -- ============================================================================
--- Migration 010 (Revision 2): Teacher Approval Gate, Super Admin Controls & Security
+-- Migration 010 (Revision 3, aligned with the live schema): Teacher Approval Gate, Super Admin Controls & Security
 -- Project: Faslawy 3 (PostgreSQL 17 / Supabase)
 --
 -- Revision 2 Fixes:
@@ -31,25 +31,17 @@ ALTER TABLE public.profiles
   ADD COLUMN IF NOT EXISTS approved_by UUID,
   ADD COLUMN IF NOT EXISTS last_active_at TIMESTAMPTZ;
 
+-- NOTE (Revision 3): the live schema already has teachers.contact_phone,
+-- plans.max_monthly_exams and subscriptions.max_students/max_groups/max_assistants/max_monthly_exams
+-- (the columns the existing trg_enforce_limit_* triggers read), so no duplicate columns are added here.
 ALTER TABLE public.teachers
-  ADD COLUMN IF NOT EXISTS phone TEXT,
   ADD COLUMN IF NOT EXISTS approval_status TEXT,
   ADD COLUMN IF NOT EXISTS rejection_reason TEXT,
   ADD COLUMN IF NOT EXISTS approved_at TIMESTAMPTZ,
   ADD COLUMN IF NOT EXISTS approved_by UUID,
   ADD COLUMN IF NOT EXISTS suspended_at TIMESTAMPTZ,
   ADD COLUMN IF NOT EXISTS terminated_at TIMESTAMPTZ,
-  ADD COLUMN IF NOT EXISTS last_active_at TIMESTAMPTZ,
-  ADD COLUMN IF NOT EXISTS max_exams_per_month INTEGER;
-
-ALTER TABLE public.plans
-  ADD COLUMN IF NOT EXISTS max_exams_per_month INTEGER;
-
-ALTER TABLE public.subscriptions
-  ADD COLUMN IF NOT EXISTS custom_max_students INTEGER,
-  ADD COLUMN IF NOT EXISTS custom_max_groups INTEGER,
-  ADD COLUMN IF NOT EXISTS custom_max_assistants INTEGER,
-  ADD COLUMN IF NOT EXISTS custom_max_exams INTEGER;
+  ADD COLUMN IF NOT EXISTS last_active_at TIMESTAMPTZ;
 
 -- One-time safe backfill of `approval_status` WITHOUT altering legacy `status` constraints.
 UPDATE public.profiles p
@@ -144,6 +136,30 @@ GRANT USAGE ON SCHEMA private TO authenticated;
 REVOKE ALL ON ALL TABLES IN SCHEMA private FROM PUBLIC, anon, authenticated;
 REVOKE ALL ON ALL SEQUENCES IN SCHEMA private FROM PUBLIC, anon, authenticated;
 REVOKE ALL ON ALL FUNCTIONS IN SCHEMA private FROM PUBLIC, anon, authenticated;
+
+-- The REVOKE above also strips EXECUTE from the six existing business RPC implementations that the
+-- SECURITY INVOKER wrappers in `public` call. Restore exactly those (and nothing else) for `authenticated`.
+DO $$
+BEGIN
+  IF to_regprocedure('private.create_student_with_limit(uuid,text,text,text,text,text)') IS NOT NULL THEN
+    GRANT EXECUTE ON FUNCTION private.create_student_with_limit(uuid,text,text,text,text,text) TO authenticated;
+  END IF;
+  IF to_regprocedure('private.create_group_with_limit(uuid,text,text,text,integer)') IS NOT NULL THEN
+    GRANT EXECUTE ON FUNCTION private.create_group_with_limit(uuid,text,text,text,integer) TO authenticated;
+  END IF;
+  IF to_regprocedure('private.create_exam_with_limit(uuid,uuid,text,text,date,numeric,text)') IS NOT NULL THEN
+    GRANT EXECUTE ON FUNCTION private.create_exam_with_limit(uuid,uuid,text,text,date,numeric,text) TO authenticated;
+  END IF;
+  IF to_regprocedure('private.record_attendance_idempotent(uuid,uuid,uuid,text,uuid,timestamptz)') IS NOT NULL THEN
+    GRANT EXECUTE ON FUNCTION private.record_attendance_idempotent(uuid,uuid,uuid,text,uuid,timestamptz) TO authenticated;
+  END IF;
+  IF to_regprocedure('private.redeem_portal_invite_atomic(text,uuid,text,text)') IS NOT NULL THEN
+    GRANT EXECUTE ON FUNCTION private.redeem_portal_invite_atomic(text,uuid,text,text) TO authenticated;
+  END IF;
+  IF to_regprocedure('private.reverse_payment_atomic(uuid,uuid,text)') IS NOT NULL THEN
+    GRANT EXECUTE ON FUNCTION private.reverse_payment_atomic(uuid,uuid,text) TO authenticated;
+  END IF;
+END $$;
 
 ALTER DEFAULT PRIVILEGES IN SCHEMA private REVOKE ALL ON TABLES FROM PUBLIC, anon, authenticated;
 ALTER DEFAULT PRIVILEGES IN SCHEMA private REVOKE ALL ON SEQUENCES FROM PUBLIC, anon, authenticated;
@@ -566,6 +582,11 @@ DROP POLICY IF EXISTS "plans_super_admin_insert" ON public.plans;
 DROP POLICY IF EXISTS "plans_super_admin_update" ON public.plans;
 DROP POLICY IF EXISTS "plans_super_admin_delete" ON public.plans;
 
+DROP POLICY IF EXISTS "plans_select_published" ON public.plans;
+CREATE POLICY "plans_select_published"
+  ON public.plans FOR SELECT TO anon, authenticated
+  USING ((is_active AND is_public) OR private.current_is_super_admin());
+
 CREATE POLICY "plans_super_admin_insert"
   ON public.plans FOR INSERT TO authenticated
   WITH CHECK (private.current_is_super_admin());
@@ -680,8 +701,7 @@ BEGIN
        OR NEW.approved_by IS NOT NULL
        OR NEW.suspended_at IS NOT NULL
        OR NEW.terminated_at IS NOT NULL
-       OR NEW.rejection_reason IS NOT NULL
-       OR NEW.max_exams_per_month IS NOT NULL THEN
+       OR NEW.rejection_reason IS NOT NULL THEN
       RAISE EXCEPTION 'FORBIDDEN: New teacher accounts must start pending owner approval without elevated quotas.'
         USING ERRCODE = '42501';
     END IF;
@@ -703,8 +723,7 @@ BEGIN
      OR NEW.approved_by IS DISTINCT FROM OLD.approved_by
      OR NEW.suspended_at IS DISTINCT FROM OLD.suspended_at
      OR NEW.terminated_at IS DISTINCT FROM OLD.terminated_at
-     OR NEW.rejection_reason IS DISTINCT FROM OLD.rejection_reason
-     OR NEW.max_exams_per_month IS DISTINCT FROM OLD.max_exams_per_month THEN
+     OR NEW.rejection_reason IS DISTINCT FROM OLD.rejection_reason THEN
     RAISE EXCEPTION 'FORBIDDEN: Only platform owner can approve, suspend, terminate, or change teacher limits.'
       USING ERRCODE = '42501';
   END IF;
@@ -811,7 +830,7 @@ BEGIN
 
   IF v_teacher_id IS NULL THEN
     INSERT INTO public.teachers (
-      owner_user_id, center_name, subject, phone, status, approval_status, last_active_at
+      owner_user_id, center_name, subject, contact_phone, status, approval_status, last_active_at
     )
     VALUES (
       p_user_id,
@@ -852,14 +871,19 @@ SET search_path = ''
 AS $$
 BEGIN
   IF COALESCE(NEW.raw_user_meta_data->>'registration_type', '') = 'teacher' THEN
-    PERFORM private._register_pending_teacher_for_uid(
-      NEW.id,
-      NEW.email,
-      COALESCE(NEW.raw_user_meta_data->>'display_name', NEW.email),
-      COALESCE(NEW.raw_user_meta_data->>'center_name', NEW.raw_user_meta_data->>'display_name'),
-      NEW.raw_user_meta_data->>'subject',
-      NEW.raw_user_meta_data->>'phone'
-    );
+    BEGIN
+      PERFORM private._register_pending_teacher_for_uid(
+        NEW.id,
+        NEW.email,
+        COALESCE(NEW.raw_user_meta_data->>'display_name', NEW.email),
+        COALESCE(NEW.raw_user_meta_data->>'center_name', NEW.raw_user_meta_data->>'display_name'),
+        NEW.raw_user_meta_data->>'subject',
+        NEW.raw_user_meta_data->>'phone'
+      );
+    EXCEPTION WHEN OTHERS THEN
+      -- Never block sign-up; the app retries via public.submit_teacher_registration() on first login.
+      RAISE WARNING 'on_auth_user_created_teacher failed for %: %', NEW.id, SQLERRM;
+    END;
   END IF;
   RETURN NEW;
 END;
@@ -1093,7 +1117,7 @@ BEGIN
     RAISE EXCEPTION 'FORBIDDEN: Only super_admin can manage subscriptions or quotas.' USING ERRCODE = '42501';
   END IF;
 
-  IF v_sub_status NOT IN ('active', 'trialing', 'past_due', 'expired', 'canceled') THEN
+  IF v_sub_status NOT IN ('active', 'expiring_soon', 'expired', 'suspended') THEN
     RAISE EXCEPTION 'Invalid subscription status: %', v_sub_status;
   END IF;
 
@@ -1115,7 +1139,7 @@ BEGIN
   IF v_sub_id IS NULL THEN
     INSERT INTO public.subscriptions (
       teacher_id, plan_id, status, starts_at, ends_at,
-      max_students, custom_max_students, custom_max_groups, custom_max_assistants, custom_max_exams, updated_at
+      max_students, max_groups, max_assistants, max_monthly_exams, updated_by, updated_at
     )
     VALUES (
       p_teacher_id,
@@ -1123,11 +1147,11 @@ BEGIN
       v_sub_status,
       now(),
       now() + make_interval(days => v_days),
-      COALESCE(p_max_students, v_plan.max_students),
       p_max_students,
       p_max_groups,
       p_max_assistants,
       p_max_exams,
+      v_actor_id,
       now()
     )
     RETURNING id INTO v_sub_id;
@@ -1138,18 +1162,15 @@ BEGIN
       status = v_sub_status,
       starts_at = COALESCE(starts_at, now()),
       ends_at = GREATEST(now(), COALESCE(ends_at, now())) + make_interval(days => v_days),
-      max_students = COALESCE(p_max_students, v_plan.max_students),
-      custom_max_students = p_max_students,
-      custom_max_groups = p_max_groups,
-      custom_max_assistants = p_max_assistants,
-      custom_max_exams = p_max_exams,
+      -- NULL = inherit the plan's limit
+      max_students = p_max_students,
+      max_groups = p_max_groups,
+      max_assistants = p_max_assistants,
+      max_monthly_exams = p_max_exams,
+      updated_by = v_actor_id,
       updated_at = now()
     WHERE id = v_sub_id;
   END IF;
-
-  UPDATE public.teachers
-  SET max_exams_per_month = p_max_exams
-  WHERE id = p_teacher_id;
 
   PERFORM private._safe_insert_audit_log(
     v_actor_id,
@@ -1249,9 +1270,9 @@ BEGIN
     t.owner_user_id,
     t.center_name,
     t.subject,
-    COALESCE(t.phone, p.phone) AS teacher_phone,
+    COALESCE(t.contact_phone, p.phone) AS teacher_phone,
     p.display_name,
-    COALESCE(p.email, u.email) AS email,
+    COALESCE(p.email, u.email::text) AS email,
     COALESCE(t.status, p.status) AS status,
     COALESCE(t.approval_status, p.approval_status, 'pending') AS approval_status,
     COALESCE(t.rejection_reason, p.rejection_reason) AS rejection_reason,
@@ -1264,10 +1285,10 @@ BEGIN
     sub.status AS subscription_status,
     sub.starts_at AS subscription_starts_at,
     sub.ends_at AS subscription_ends_at,
-    COALESCE(sub.custom_max_students, sub.max_students, pl.max_students) AS max_students,
-    COALESCE(sub.custom_max_groups, pl.max_groups) AS max_groups,
-    COALESCE(sub.custom_max_assistants, pl.max_assistants) AS max_assistants,
-    COALESCE(sub.custom_max_exams, t.max_exams_per_month, pl.max_exams_per_month) AS max_exams_per_month
+    COALESCE(sub.max_students, pl.max_students) AS max_students,
+    COALESCE(sub.max_groups, pl.max_groups) AS max_groups,
+    COALESCE(sub.max_assistants, pl.max_assistants) AS max_assistants,
+    COALESCE(sub.max_monthly_exams, pl.max_monthly_exams) AS max_exams_per_month
   FROM public.teachers t
   LEFT JOIN public.profiles p ON p.user_id = t.owner_user_id
   LEFT JOIN auth.users u ON u.id = t.owner_user_id
@@ -1490,6 +1511,19 @@ BEGIN
     RAISE EXCEPTION 'FORBIDDEN: Center account is not approved by platform owner.' USING ERRCODE = '42501';
   END IF;
 
+  -- Allow a guardian to redeem an invite: only redeemed_at/redeemed_by may change, and only for an approved center
+  IF TG_TABLE_NAME = 'portal_invites'
+     AND TG_OP = 'UPDATE'
+     AND OLD.redeemed_at IS NULL
+     AND OLD.revoked_at IS NULL
+     AND NEW.redeemed_by = v_uid
+     AND (to_jsonb(NEW) - 'redeemed_at' - 'redeemed_by') = (to_jsonb(OLD) - 'redeemed_at' - 'redeemed_by') THEN
+    IF private._is_teacher_approved_by_id(v_teacher_id) THEN
+      RETURN NEW;
+    END IF;
+    RAISE EXCEPTION 'FORBIDDEN: Center account is not approved by platform owner.' USING ERRCODE = '42501';
+  END IF;
+
   IF NOT private._is_approved_center_actor_uid(v_teacher_id, v_uid) THEN
     RAISE EXCEPTION 'FORBIDDEN: Teacher account is pending owner approval or inactive.' USING ERRCODE = '42501';
   END IF;
@@ -1527,55 +1561,8 @@ BEGIN
   END LOOP;
 END $$;
 
--- Monthly exam limit enforcement trigger (enforces approval + monthly quota per teacher)
-CREATE OR REPLACE FUNCTION private.enforce_monthly_exam_quota()
-RETURNS TRIGGER
-LANGUAGE plpgsql
-SECURITY DEFINER
-SET search_path = ''
-AS $$
-DECLARE
-  v_uid UUID := auth.uid();
-  v_limit INTEGER;
-  v_used INTEGER;
-BEGIN
-  IF NOT private._is_privileged_trigger_caller()
-     AND NOT private._is_approved_center_actor_uid(NEW.teacher_id, v_uid) THEN
-    RAISE EXCEPTION 'FORBIDDEN: Teacher account is not active or pending owner approval.' USING ERRCODE = '42501';
-  END IF;
-
-  SELECT COALESCE(sub.custom_max_exams, t.max_exams_per_month, pl.max_exams_per_month)
-  INTO v_limit
-  FROM public.teachers t
-  LEFT JOIN LATERAL (
-    SELECT s.*
-    FROM public.subscriptions s
-    WHERE s.teacher_id = t.id AND s.status = 'active'
-    ORDER BY s.starts_at DESC NULLS LAST
-    LIMIT 1
-  ) sub ON TRUE
-  LEFT JOIN public.plans pl ON pl.id = sub.plan_id
-  WHERE t.id = NEW.teacher_id;
-
-  IF v_limit IS NOT NULL AND v_limit > 0 THEN
-    SELECT COUNT(*) INTO v_used
-    FROM public.exams e
-    WHERE e.teacher_id = NEW.teacher_id
-      AND date_trunc('month', COALESCE(e.created_at, now())) = date_trunc('month', now());
-
-    IF v_used >= v_limit THEN
-      RAISE EXCEPTION 'LIMIT: Monthly exam quota reached (%)', v_limit;
-    END IF;
-  END IF;
-
-  RETURN NEW;
-END;
-$$;
-
-REVOKE ALL ON FUNCTION private.enforce_monthly_exam_quota() FROM PUBLIC, anon, authenticated;
-
+-- Monthly exam quota: enforced by the existing trg_enforce_limit_exams trigger
+-- (reads subscriptions.max_monthly_exams / plans.max_monthly_exams). Revision 3 removes the
+-- duplicate trigger that read a second, never-populated column.
 DROP TRIGGER IF EXISTS trg_enforce_monthly_exam_quota ON public.exams;
-CREATE TRIGGER trg_enforce_monthly_exam_quota
-  BEFORE INSERT ON public.exams
-  FOR EACH ROW
-  EXECUTE FUNCTION private.enforce_monthly_exam_quota();
+DROP FUNCTION IF EXISTS private.enforce_monthly_exam_quota();

@@ -59,6 +59,9 @@ export interface PlanRow {
   max_groups?: number | null;
   max_assistants?: number | null;
   max_exams_per_month?: number | null;
+  /** Live DB column name for the monthly exam limit. */
+  max_monthly_exams?: number | null;
+  is_public?: boolean;
   is_active?: boolean;
   created_at?: string;
 }
@@ -72,6 +75,9 @@ export interface SubscriptionRow {
   ends_at?: string | null;
   updated_at?: string | null;
   max_students?: number | null;
+  max_groups?: number | null;
+  max_assistants?: number | null;
+  max_monthly_exams?: number | null;
   custom_max_students?: number | null;
   custom_max_groups?: number | null;
   custom_max_assistants?: number | null;
@@ -168,6 +174,8 @@ export interface GroupSessionRow {
   group_id: string;
   teacher_id?: string | null;
   session_date?: string | null;
+  start_time?: string | null;
+  end_time?: string | null;
   topic?: string | null;
   status?: string | null;
   created_at?: string;

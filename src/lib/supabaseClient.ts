@@ -1,15 +1,30 @@
 import { createClient, type SupabaseClient } from '@supabase/supabase-js';
 import type { PublicConfig } from './types';
 
-// In-memory storage adapter: keeps session tokens out of localStorage.
+// Session storage adapter: the session survives a page refresh but is cleared when the tab closes
+// (never written to long-lived localStorage). Falls back to memory if sessionStorage is unavailable.
 const memoryStore = new Map<string, string>();
 const inMemoryStorage = {
-  getItem: (key: string): string | null => memoryStore.get(key) ?? null,
+  getItem: (key: string): string | null => {
+    try {
+      return window.sessionStorage.getItem(key);
+    } catch {
+      return memoryStore.get(key) ?? null;
+    }
+  },
   setItem: (key: string, value: string): void => {
-    memoryStore.set(key, value);
+    try {
+      window.sessionStorage.setItem(key, value);
+    } catch {
+      memoryStore.set(key, value);
+    }
   },
   removeItem: (key: string): void => {
-    memoryStore.delete(key);
+    try {
+      window.sessionStorage.removeItem(key);
+    } catch {
+      memoryStore.delete(key);
+    }
   },
 };
 

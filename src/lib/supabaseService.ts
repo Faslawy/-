@@ -407,7 +407,7 @@ export async function signUpWithEmail(
       centerName: cleanCenterName,
       subject: cleanSubject,
       phone: cleanPhone,
-    }).catch(() => undefined);
+    });
   }
 
   return {
@@ -505,7 +505,7 @@ export async function loadAuthSessionContext(
           : 'مركز تعليمي جديد',
       subject: typeof meta.subject === 'string' ? meta.subject : null,
       phone: typeof meta.phone === 'string' ? meta.phone : null,
-    }).catch(() => undefined);
+    });
 
     const { data: refreshedProfile } = await sb
       .from('profiles')
@@ -897,6 +897,12 @@ export async function fetchAdminTeachersOverview(): Promise<AdminTeacherOverview
     }));
   }
 
+  // The fallback is only for installations that have not applied migration 010.
+  // Never turn authorization/RLS/database failures into an empty teacher list.
+  if (error && error.code !== 'PGRST202') {
+    throw new Error(translateSupabaseError(error));
+  }
+
   // Fallback before migration 010 RPC is deployed
   const [teachersRes, profilesRes, subsRes, plansRes] = await Promise.all([
     sb.from('teachers').select('*').order('created_at', { ascending: false }),
@@ -904,6 +910,11 @@ export async function fetchAdminTeachersOverview(): Promise<AdminTeacherOverview
     sb.from('subscriptions').select('*').order('starts_at', { ascending: false }),
     sb.from('plans').select('*'),
   ]);
+
+  const fallbackError = teachersRes.error || profilesRes.error || subsRes.error || plansRes.error;
+  if (fallbackError) {
+    throw new Error(translateSupabaseError(fallbackError));
+  }
 
   return mergeTeacherOverviewFallback(
     ((teachersRes.data || []) as Raw[]).map(adaptTeacher),
@@ -1021,7 +1032,7 @@ export async function fetchSuperAdminDashboardData(): Promise<{
     sb.from('portal_invites').select('*').order('created_at', { ascending: false }),
     sb.from('audit_logs').select('*').order('created_at', { ascending: false }).limit(80),
     sb.from('notifications').select('*').order('created_at', { ascending: false }).limit(30),
-    fetchAdminTeachersOverview().catch(() => []),
+    fetchAdminTeachersOverview(),
   ]);
 
   if (plansRes.error) {

@@ -86,3 +86,15 @@
 - تم فحص RLS: قراءة الباقات المنشورة عامة، بينما إدراج/تحديث/حذف الباقات والاشتراكات ومدفوعات المنصة محصور في `super_admin`، ودالة إدارة الاشتراك تتحقق داخلياً من هوية `super_admin`.
 - أُزيل fallback العميل الذي كان ينفذ `upsert` مباشراً عند غياب RPC؛ أصبح المسار يفشل مغلقاً برسالة واضحة بدلاً من تجاوز التحقق الذري والصلاحيات.
 - أضيف اختبار regression ثابت في `src/lib/subscriptionFlow.test.ts` لمنع عودة هذا المسار.
+
+## المرحلة الخامسة — تدقيق الصلاحيات ودوال SECURITY DEFINER
+
+كشف فحص Supabase الأمني أن الدالتين `public.log_profile_status_change()` و`public.set_new_teacher_pending()` كانتا قابلتين للتنفيذ من `PUBLIC` و`anon` و`authenticated` رغم أنهما مستخدمتان فقط كمحفزين على جدول `profiles`.
+
+تم تطبيق `013_revoke_exposed_security_definer` على الإنتاج. أعيد تعريف الدالتين باستخدام `SET search_path = ''` وتأهيل مراجع الجداول صراحةً، ثم سُحبت صلاحية `EXECUTE` من `PUBLIC`, `anon`, و`authenticated`. بقي محفزا `trg_log_profile_status_change` و`trg_new_teacher_pending` مرتبطين بالدالتين.
+
+بعد الإصلاح أصبحت نتائج الصلاحيات للدالتين: `anon_execute=false`, `authenticated_execute=false`, و`public_execute=false`، مع بقاء `security_definer=true` و`search_path` فارغًا. لم تُنشأ أي بيانات اختبار ولم تُجرَ تغييرات على بيانات المستخدمين.
+
+أعاد فحص Supabase الأمني اختفاء تحذيرات الدوال المكشوفة. بقي تنبيه مستقل واحد: حماية كلمات المرور المسربة في Supabase Auth غير مفعلة، وهو إعداد Auth خارجي لا يتم تغييره ضمن Migration قاعدة البيانات؛ يجب تفعيله من إعدادات Authentication/Password Security في لوحة Supabase.
+
+أضيف الاختبار الثابت `src/lib/migration013Security.test.ts` لمنع إعادة كشف الدالتين مستقبلًا.

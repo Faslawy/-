@@ -985,24 +985,9 @@ export async function manageTeacherSubscription(input: {
   if (!error) return;
 
   if (error.code === 'PGRST202') {
-    const startsAt = new Date();
-    const endsAt = new Date(startsAt.getTime() + durationDays * 24 * 60 * 60 * 1000);
-    const { error: legacyErr } = await sb.from('subscriptions').upsert(
-      {
-        teacher_id: input.teacherId,
-        plan_id: input.planId,
-        status,
-        starts_at: startsAt.toISOString(),
-        ends_at: endsAt.toISOString(),
-        max_students: toIntOrNull(input.maxStudents),
-        max_groups: toIntOrNull(input.maxGroups),
-        max_assistants: toIntOrNull(input.maxAssistants),
-        max_monthly_exams: toIntOrNull(input.maxExamsPerMonth),
-      },
-      { onConflict: 'teacher_id' }
+    throw new Error(
+      'إدارة اشتراك المدرس تعتمد على دالة قاعدة البيانات admin_manage_teacher_subscription. يرجى تطبيق ترحيلات Supabase قبل المتابعة.'
     );
-    if (legacyErr) throw new Error(translateSupabaseError(legacyErr));
-    return;
   }
 
   throw new Error(translateSupabaseError(error));
@@ -1576,4 +1561,3 @@ export async function runLiveTableDiagnostics(): Promise<
 }
 
 export type { TeacherApprovalStatus };
-

@@ -407,7 +407,7 @@ export async function signUpWithEmail(
       centerName: cleanCenterName,
       subject: cleanSubject,
       phone: cleanPhone,
-    }).catch(() => undefined);
+    });
   }
 
   return {
@@ -505,7 +505,7 @@ export async function loadAuthSessionContext(
           : 'مركز تعليمي جديد',
       subject: typeof meta.subject === 'string' ? meta.subject : null,
       phone: typeof meta.phone === 'string' ? meta.phone : null,
-    }).catch(() => undefined);
+    });
 
     const { data: refreshedProfile } = await sb
       .from('profiles')
@@ -897,6 +897,12 @@ export async function fetchAdminTeachersOverview(): Promise<AdminTeacherOverview
     }));
   }
 
+  // The fallback is only for installations that have not applied migration 010.
+  // Never turn authorization/RLS/database failures into an empty teacher list.
+  if (error && error.code !== 'PGRST202') {
+    throw new Error(translateSupabaseError(error));
+  }
+
   // Fallback before migration 010 RPC is deployed
   const [teachersRes, profilesRes, subsRes, plansRes] = await Promise.all([
     sb.from('teachers').select('*').order('created_at', { ascending: false }),
@@ -904,6 +910,11 @@ export async function fetchAdminTeachersOverview(): Promise<AdminTeacherOverview
     sb.from('subscriptions').select('*').order('starts_at', { ascending: false }),
     sb.from('plans').select('*'),
   ]);
+
+  const fallbackError = teachersRes.error || profilesRes.error || subsRes.error || plansRes.error;
+  if (fallbackError) {
+    throw new Error(translateSupabaseError(fallbackError));
+  }
 
   return mergeTeacherOverviewFallback(
     ((teachersRes.data || []) as Raw[]).map(adaptTeacher),
@@ -985,24 +996,9 @@ export async function manageTeacherSubscription(input: {
   if (!error) return;
 
   if (error.code === 'PGRST202') {
-    const startsAt = new Date();
-    const endsAt = new Date(startsAt.getTime() + durationDays * 24 * 60 * 60 * 1000);
-    const { error: legacyErr } = await sb.from('subscriptions').upsert(
-      {
-        teacher_id: input.teacherId,
-        plan_id: input.planId,
-        status,
-        starts_at: startsAt.toISOString(),
-        ends_at: endsAt.toISOString(),
-        max_students: toIntOrNull(input.maxStudents),
-        max_groups: toIntOrNull(input.maxGroups),
-        max_assistants: toIntOrNull(input.maxAssistants),
-        max_monthly_exams: toIntOrNull(input.maxExamsPerMonth),
-      },
-      { onConflict: 'teacher_id' }
+    throw new Error(
+      'إدارة اشتراك المدرس تعتمد على دالة قاعدة البيانات admin_manage_teacher_subscription. يرجى تطبيق ترحيلات Supabase قبل المتابعة.'
     );
-    if (legacyErr) throw new Error(translateSupabaseError(legacyErr));
-    return;
   }
 
   throw new Error(translateSupabaseError(error));
@@ -1036,7 +1032,7 @@ export async function fetchSuperAdminDashboardData(): Promise<{
     sb.from('portal_invites').select('*').order('created_at', { ascending: false }),
     sb.from('audit_logs').select('*').order('created_at', { ascending: false }).limit(80),
     sb.from('notifications').select('*').order('created_at', { ascending: false }).limit(30),
-    fetchAdminTeachersOverview().catch(() => []),
+    fetchAdminTeachersOverview(),
   ]);
 
   if (plansRes.error) {
@@ -1576,4 +1572,3 @@ export async function runLiveTableDiagnostics(): Promise<
 }
 
 export type { TeacherApprovalStatus };
-
